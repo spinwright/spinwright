@@ -23,10 +23,8 @@ static_frame/test/unit/test_type_blocks.py::TestUnit::test_type_blocks_group_d
 
 Testing:
 
-static_frame/test/unit/test_frame.py::TestUnit::test_frame_assign_apply_element_a
-nemotron-3-super
-
-
+ollama/glm-5.2
+ollama/kimi-k2.7-code
 
 static_frame/test/unit/test_pivot.py::TestUnit::test_pivot_core_b
 
@@ -51,3 +49,13 @@ ollama/minimax-m3
 Mixed Results
 
 ollama/glm-5.2
+
+
+
+Evaluated:
+ollama/nemotron-3-super : context was too long
+
+
+## Multiple Attempts Could not find an Optimization
+
+static_frame/test/unit/test_frame.py::TestUnit::test_frame_assign_apply_element_a
