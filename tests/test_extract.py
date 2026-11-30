@@ -205,6 +205,20 @@ def test_sanitize_strips_parametrize_suffix():
     )
 
 
+def test_sanitize_root_level_test_file_is_not_collectable():
+    # A root-level nodeid would otherwise yield ``test_foo__test_bar.py``,
+    # which pytest's default ``test_*.py`` pattern collects.
+    name = extract.sanitize_test_id("test_foo.py::test_bar")
+    assert name == "sw_test_foo__test_bar"
+
+
+def test_sanitize_trailing_test_is_not_collectable():
+    # ``*_test.py`` is pytest's other default pattern.
+    name = extract.sanitize_test_id("tests/test_foo.py::TestThing::bar_test")
+    assert name == "tests_test_foo__TestThing__bar_test_sw"
+    assert not name.startswith("test_")
+
+
 # ---------------------------------------------------------------------------
 # Happy path: LLM writes a good extraction and ends the turn
 # ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 > A specialized agent that uses an LLM to find performance bottlenecks in Python code and propose targeted improvements as pull requests.
 
-This document describes Spinwright **as built** (v1.0.0, last code change 2026-07-02; this revision 2026-11-30). Design that was planned but not implemented is collected in §18 (Deferred Design) rather than described inline. §19 (Picking This Up) summarizes current status and next steps.
+This document describes Spinwright **as built** (v1.1.0, last code change 2026-11-30; this revision 2026-11-30). Design that was planned but not implemented is collected in §18 (Deferred Design) rather than described inline. §19 (Picking This Up) summarizes current status and next steps.
 
 ## 1. Overview
 
@@ -190,7 +190,7 @@ The extraction conversation (tools: `list_tests`, `get_test_source`, `read_sourc
 ```
 
 `corpus_dir` defaults to `spinwright` (`[corpus] dir`). `sanitized_id` drops `.py`, strips `[...]` parametrize suffixes, replaces each run of non-alphanumerics with `_`, and joins path and `::` parts with `__`:
-`tests/test_foo.py::TestThing::test_bar` → `tests_test_foo__TestThing__test_bar`.
+`tests/test_foo.py::TestThing::test_bar` → `tests_test_foo__TestThing__test_bar`. So the target's pytest never collects a harness under its default `python_files` patterns, a leading `test_` gets an `sw_` prefix and a trailing `_test` an `_sw` suffix (`test_foo.py::test_bar` → `sw_test_foo__test_bar`). A target with a custom `python_files` (e.g. `*.py`) that collects the corpus dir is not guarded against.
 
 The harness module exposes:
 
@@ -265,16 +265,16 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
 
 - `baseline` wall time and Callgrind result for the original HEAD (for reporting).
 - `iterations`: per-iteration records (focus, conversation, diff, measurements, improvement, accepted/rejected reason, commit SHA).
-- `explored`: list of `"{filename}:{lineno}:{funcname}"` keys. A focus is added **only when its attempt is rejected**.
+- `explored`: list of `"{filename}:{lineno}:{funcname}"` keys. Every attempted focus is added, accepted or rejected, so no function is selected twice in a run.
 - Token and wall-clock spend.
 
 ### 7.2 One Iteration
 
 1. Run cProfile on the harness (200 iterations) and select the **focus**: the top-cumtime entry whose file is inside the repo, not in the corpus dir, not a `<module>`/`<lambda>`/comprehension/genexpr frame, and not in `explored`. No candidate → stop (`no_remaining_bottlenecks`).
 2. `optimize_once`: measure the current baseline (wall time + Callgrind), then start one LLM conversation with the harness source, baseline numbers, and a `FocusHint` for the chosen function. The prompt is single-shot: the model may profile and read source, then makes **one** edit and ends its turn.
-3. The orchestrator takes `git diff` (tracked files, vs HEAD). Empty diff → reject.
-4. Measure the candidate. Verify failure, crash, uncomputable or below-threshold improvement → reject and `git checkout` all changes.
-5. Otherwise accept: commit the changed (tracked) paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
+3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
+4. Measure the candidate. Verify failure, crash, uncomputable or below-threshold improvement → reject, `git checkout` all tracked changes, and delete the new files.
+5. Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
 
 ### 7.3 Stopping Conditions
 
@@ -327,7 +327,7 @@ Tools are bound per conversation in `tools/registry.py`. Paths are confined to t
 | `edit_file` | `path`, `old_string`, `new_string` | As above |
 | `write_file` | `path`, `content` | As above |
 | `run_python` | `code`, `timeout_seconds?` | As above |
-| `git_diff` | — | Diff of tracked files vs HEAD |
+| `git_diff` | — | Diff of tracked files vs HEAD (the orchestrator's own diff also includes new source files; §7.2) |
 | `git_revert_path` | `path` | `git checkout HEAD -- path` |
 | `git_revert_all` | — | Revert all tracked changes |
 
@@ -412,7 +412,7 @@ The reusable GitHub workflow uses `local` mode and does the push/PR itself (§12
 ## 11. CLI
 
 ```
-spinwright [-v|--verbose] [-q|--quiet] <command> ...      # global flags currently unused
+spinwright <command> ...
 
 spinwright prep <repo> [-w PATH] [--ref REF] [--extras A,B] [-r FILE]... [--config F]
 spinwright candidates <ws> [--test-path P]... [--json | --nodeids] [--limit 50] [--config F]
@@ -431,7 +431,7 @@ spinwright run <ws> --extraction NAME [--model SPEC] [--config F]
   - `RUN_DIR=<path>`
   - `SURVIVING_PATCHES=<n>`
   - `PUBLISH=1|0` — 1 if there are surviving patches or a review attempt was committed.
-- Exit codes: `run` returns 1 when no patches survive (even if a review PR was produced) or the regression check failed, else 0. `optimize` returns 0 iff the patch was accepted.
+- Exit codes: `run` returns 1 when no patches survive and no `--always-publish` review commit was made, or when the regression check failed; else 0 (a published review PR is a success). `optimize` returns 0 iff the patch was accepted.
 
 ## 12. GitHub Action
 
@@ -460,7 +460,7 @@ Target repos copy the stub to `.github/workflows/spinwright.yml` and pin `@ref`;
 | `model` | `""` | Model spec; blank ⇒ Spinwright default. |
 | `ollama_host` | `""` | Self-hosted Ollama base URL; blank ⇒ Ollama Cloud. |
 | `python_version` | `"3.14"` | Python for the job. |
-| `spinwright_install_spec` | `"spinwright"` | `pip install` argument (PyPI name or `git+https://…@ref`). |
+| `spinwright_install_spec` | `"spinwright==<version>"` | `pip install` argument. Defaults to the PyPI release matching the workflow's version (kept equal to `spinwright.__version__` by a test); override with `git+https://…@ref` for forks or unreleased code. |
 
 The example stub exposes `test`, `test_path`, `requirements`, `extras`, `model`, `always_publish`, and pins the install spec to a git URL.
 
@@ -495,7 +495,7 @@ Committed under `{corpus_dir}` on the workspace branch:
 └── <sanitized_id>.NOTES.md     # provenance metadata
 ```
 
-Accepted optimization patches are committed on the same branch. Harnesses are meant to be invoked only by Spinwright's drivers. **Caveat:** `sanitize_test_id` does not guarantee a non-`test_` prefix — a root-level nodeid such as `test_foo.py::test_bar` yields `test_foo__test_bar.py`, which pytest would collect.
+Accepted optimization patches are committed on the same branch. Harnesses are meant to be invoked only by Spinwright's drivers; their names avoid pytest's default collection patterns (§5).
 
 ## 14. Logging and Observability
 
@@ -526,9 +526,8 @@ Progress is logged to stderr. Raw profiler and callgrind outputs are written to 
 1. `slow_threshold_seconds` needs per-repo tuning (code default 0.001, Action 0.05); consider top-P% by duration instead of an absolute threshold.
 2. Should the agent read `git log` / `git blame` on hot functions to inform reasoning?
 3. Is `max_patches_proposed = 1` (single-shot) the intended default, or a cost-saving setting from model evaluation? It makes `explored` and multi-patch stacking effectively unused.
-4. Should `run` exit 0 when it successfully publishes a review PR?
-5. Should extraction tokens count against `tokens_per_run`?
-6. Should the wall-time fallback gate use the same 20% threshold as Callgrind, given its noise?
+4. Should extraction tokens count against `tokens_per_run`?
+5. Should the wall-time fallback gate use the same 20% threshold as Callgrind, given its noise?
 
 ## 17. Milestones
 
@@ -562,24 +561,24 @@ Designed at the outset but not built. Retained as direction, not commitment.
 
 ### Where things stand
 
-- **Version 1.0.0** (RC) with M1–M5 complete. The pipeline works end to end locally and as a reusable GitHub Action against static-frame.
-- **Tests:** 230 passed, 1 skipped (`pytest -q`, ~80 s). Thirteen slow/LLM-calling tests in `tests/test_optimize.py`, `tests/test_cli_optimize.py`, `tests/test_cli_run.py` and `tests/test_loop.py` are commented out, so the LLM paths have no automated coverage.
+- **Version 1.1.0** (1.0.0 was released to PyPI 2026-06-18) with M1–M5 complete. The pipeline works end to end locally and as a reusable GitHub Action against static-frame.
+- **Tests:** 240 passed, 1 skipped (`pytest -q`, ~80 s). Thirteen slow/LLM-calling tests in `tests/test_optimize.py`, `tests/test_cli_optimize.py`, `tests/test_cli_run.py` and `tests/test_loop.py` are commented out, so the LLM paths have no automated coverage.
 - **Effective behavior is single-shot:** `max_patches_proposed = 1` (previously 10) and a 15-minute wall clock mean a typical `run` is one focus → one edit → one gate decision. The multi-iteration machinery exists but isn't exercised by default.
 - **Recent work was model evaluation** (see `notes.txt`): running the pipeline on static-frame tests with `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result integrated (`test_type_blocks_group_d`), several tests still being evaluated, and one (`test_frame_assign_apply_element_a`) where repeated attempts found nothing. These results live only in notes and PRs; there is no structured record.
 - The default model string (`claude-opus-4-7`) predates the models now being evaluated.
 
 ### Suggested next steps
 
-1. **Fix issues found while reconciling this SPEC.**
-   - Harness file names can start with `test_` and be collected by the target's pytest (§13); prefix or otherwise guarantee non-collection.
-   - `git_diff` and the commit step only see tracked files, so a new module written via `write_file` is silently dropped from the gated patch.
-   - `explored` is only updated on rejection, so an accepted focus can be selected again.
-   - `run` exits 1 after successfully publishing a review PR; `--verbose`/`--quiet` are accepted but do nothing.
-   - `examples/github-action.yml` comments describe Ollama as local and keyless (contradicting the Ollama Cloud default) and tell users to set an `ollama_host` input the stub doesn't forward; `optimize.yml`'s `model` description has the same drift.
-2. **Reconcile README with the code.** README still says slow threshold 0.1, 10 patches, 30 extraction turns, and 5 wall-time repeats.
+1. ~~**Fix issues found while reconciling this SPEC.**~~ Done 2026-11-30:
+   - Harness names avoid pytest's default `test_*.py` / `*_test.py` patterns (`sw_` prefix / `_sw` suffix; §5).
+   - New source files created by the agent are included in the gated diff and commit, and deleted on reject (§7.2).
+   - `explored` records every attempted focus, accepted or not (§7.1).
+   - `run` exits 0 after publishing an `--always-publish` review PR; the unused `--verbose`/`--quiet` flags were removed (§11).
+   - `examples/github-action.yml` and `optimize.yml` now describe Ollama Cloud as the default (`OLLAMA_API_KEY` required) and show `ollama_host` for self-hosted servers.
+2. ~~**Reconcile README with the code.**~~ Done 2026-11-30: defaults (slow threshold, patches, extraction turns, wall-time repeats, budgets), `--always-publish`/`--runs-dir`/exit codes, Action inputs, the stem recipe, and the stale `OWNER` placeholder (also in the example stub).
 3. **Restore the LLM/integration tests** behind a pytest marker (e.g. `-m llm`, excluded by default) instead of commented-out code, so they can be run deliberately before releases.
 4. **Make model evaluation systematic** (M6 logging): per-turn JSONL logs, per-model token and cost accounting, retained profiler output, and a small script or `report` command that tabulates runs by model × test. This turns the `notes.txt` experiments into comparable data and informs the default model.
 5. **Reduce cost per run:** extraction reuse keyed on the test file's SHA, baseline caching, and counting extraction tokens against the budget.
 6. **Revisit loop defaults** once per-model data exists: `max_patches_proposed`, wall clock, and whether the wall-time fallback should use a stricter threshold.
 7. **Improve search quality:** line_profiler-driven depth-first descent (§18), then LLM candidate ranking with iteration over the top K candidates.
-8. **Release hygiene:** confirm whether 1.0.0 is on PyPI; if so, drop the git-URL install spec from the example stub and the "until it lands on PyPI" wording in README, and tag a release that target repos can pin.
+8. ~~**Release hygiene.**~~ Done 2026-11-30: 1.0.0 was already on PyPI, but the `@main` workflow needs features added after it (`--always-publish`, `PUBLISH=`). Bumped to 1.1.0; the workflow's default install spec is pinned to `spinwright==1.1.0` (a test keeps it equal to `__version__`), and the example stub pins `uses: …@v1.1.0` with no git-URL install. Releasing 1.1.0 (tag `v1.1.0` + GitHub release, which triggers the PyPI publish) completes it.

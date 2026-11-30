@@ -71,7 +71,7 @@ def _print_loop_summary(loop_result: loop_mod.LoopResult) -> None:
     print(f"Agent loop: {loop_result.stop_reason}")
     print(f"  iterations:        {len(loop_result.iterations)}")
     print(f"  accepted patches:  {loop_result.accepted_count}")
-    print(f"  explored rejects:  {len(loop_result.explored)}")
+    print(f"  explored foci:     {len(loop_result.explored)}")
     print(f"  tokens spent:      {loop_result.spent_tokens:,}")
     print(f"  wall-clock:        {loop_result.elapsed_seconds:.1f}s")
     if loop_result.baseline is not None:
@@ -298,6 +298,8 @@ def run(
     # commit, 0 otherwise.
     print(f"PUBLISH={'1' if do_publish else '0'}")
 
-    if surviving_patches == 0:
+    # A published --always-publish review PR is a successful run even though
+    # no patch cleared the gate.
+    if surviving_patches == 0 and not review_attempts:
         return 1
     return 0 if (reg is None or reg.passed) else 1

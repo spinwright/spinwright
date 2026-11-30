@@ -146,6 +146,9 @@ def optimize_once(
         f"running optimization agent on {provider.name}/{model} "
         f"(up to {config.budget.max_extraction_turns} turns)…"
     )
+    # Snapshot untracked files so new modules the agent creates can be told
+    # apart from pre-existing ones and included in (or reverted from) the patch.
+    untracked_before = git.git_untracked(ws.repo_dir)
     conversation = run_conversation(
         provider,
         model=model,
@@ -161,7 +164,8 @@ def optimize_once(
         f"{conversation.output_tokens} output tokens"
     )
 
-    diff = git.git_diff(ws.repo_dir)
+    new_paths = sorted(git.git_untracked(ws.repo_dir) - untracked_before)
+    diff = git.git_diff(ws.repo_dir, new_paths)
 
     if not diff.strip():
         return OptimizationResult(
@@ -197,7 +201,7 @@ def optimize_once(
     except DriverError as e:
         # The LLM's edit broke the extraction (import error, syntax error,
         # whatever). Treat as a rejected candidate and revert cleanly.
-        revert = git.git_revert_all(ws.repo_dir)
+        revert = git.git_revert_all(ws.repo_dir, new_paths)
         return OptimizationResult(
             accepted=False,
             nodeid_or_extraction=str(extraction_path),
@@ -228,7 +232,7 @@ def optimize_once(
     gate_metric = primary_metric
 
     if not candidate_vr.passed:
-        revert = git.git_revert_all(ws.repo_dir)
+        revert = git.git_revert_all(ws.repo_dir, new_paths)
         return OptimizationResult(
             accepted=False,
             nodeid_or_extraction=str(extraction_path),
@@ -251,7 +255,7 @@ def optimize_once(
         )
 
     if rel_primary is None or rel_primary < threshold:
-        revert = git.git_revert_all(ws.repo_dir)
+        revert = git.git_revert_all(ws.repo_dir, new_paths)
         reason = (
             f"{_metric_label(gate_metric)} improvement {rel_primary:.2%} is below threshold {threshold:.0%}"
             if rel_primary is not None

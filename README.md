@@ -7,7 +7,8 @@ with the surviving optimizations.
 
 ## Install
 
-Spinwright targets Python 3.11+. Until it lands on PyPI:
+Spinwright targets Python 3.11+ and is published on
+[PyPI](https://pypi.org/project/spinwright/):
 
 ```sh
 pip install spinwright
@@ -78,7 +79,8 @@ you're done.
 ### `candidates` — discover slow eligible tests
 
 Runs the target's pytest suite once with `--durations=0`, filters by your
-configured threshold (default 0.1s), then AST-filters for eligibility per
+configured `slow_threshold_seconds` (default 0.001s; the GitHub Action uses
+0.05s), then AST-filters for eligibility per
 SPEC §5.2 (no fixtures except `tmp_path`, no parametrize/skip markers, no
 hypothesis, no in-test network/subprocess/`open()`, seeded RNG).
 
@@ -106,25 +108,34 @@ spinwright extract <workspace> --test 'tests/test_x.py::test_y'
 ```
 
 Sanity-checks the extraction (one full `setup → run → verify`) before
-committing. A broken extraction is reported and NOT committed.
+committing. A broken extraction is reported and NOT committed. On success it
+prints the harness stem to pass as `--extraction` to the later commands.
+Harness names avoid pytest's default `test_*.py` / `*_test.py` patterns
+(a root-level `test_foo.py::test_bar` becomes `sw_test_foo__test_bar`), so the
+target's own test run won't collect them.
+
+The extraction conversation is capped at `budget.max_extraction_turns`
+(default 100); the same cap applies to each optimization conversation.
 
 ### `measure` — benchmark an extracted harness
 
 ```sh
-spinwright measure <workspace> --extraction <stem>      # default 5 repeats
+spinwright measure <workspace> --extraction <stem>      # default 3 repeats
 spinwright measure <workspace> --extraction <stem> --repeats 10
 spinwright measure <workspace> --extraction <stem> --json
 ```
 
 `<stem>` is the sanitized test id (the bare filename without `.py`); pasting
-the longer form `spinwright/<stem>.py` also works. Reports best/median/stddev
+the longer form `spinwright/<stem>.py` also works. Each repeat times
+`run(state)` over a `timeit` autorange batch. Reports best/median/stddev
 wallclock and (on Linux with valgrind) Callgrind instructions per call. Hints
 the next step on success.
 
 ### `optimize` — one round of LLM optimization
 
 Measures baseline → drives the LLM through one optimization conversation
-(profile via cProfile, read source, propose ONE edit, sanity-check) →
+(profile via cProfile, read source, propose ONE edit; it may modify existing
+files or add new modules) →
 remeasures → accepts if the configured `improvement_threshold` (default 20%)
 is met and `verify()` still passes; otherwise reverts everything.
 
@@ -138,21 +149,33 @@ reason + a truncated diff of what the LLM tried.
 
 ### `run` — full agent loop
 
-Iterates `optimize` up to `budget.max_patches_proposed` times,
-tracking explored functions to avoid loops. Then runs the target's pytest
+Iterates `optimize` up to `budget.max_patches_proposed` times (default **1**,
+i.e. single-shot), each time focusing the agent on the hottest function not yet
+attempted. Also bounded by `budget.tokens_per_run` (2M) and
+`budget.max_wall_clock_minutes` (15). Then runs the target's pytest
 suite as a regression check and drops any patch that breaks it
 (linear-revert; falls back to drop-all if no single revert restores green).
-Finally builds `PR.md` + `run_summary.json` under `./spinwright-runs/<run_id>/`.
+Finally builds `PR.md` + `run_summary.json` under `./spinwright-runs/<run_id>/`
+(override with `--runs-dir`).
 
 ```sh
 spinwright run <workspace> --extraction <stem>
 spinwright run <workspace> --extraction <stem> --test-path src/foo/tests
 spinwright run <workspace> --extraction <stem> --skip-regression
 spinwright run <workspace> --extraction <stem> --no-pr
+spinwright run <workspace> --extraction <stem> --always-publish
 ```
 
 `--test-path` constrains the regression check to a subtree of the test suite.
 Use it to keep CI runtime sane when the full suite is large.
+
+`--always-publish` builds a review PR even when no patch clears the gate: the
+most-improved unaccepted attempt is committed so you can see what the model
+tried (handy when comparing models).
+
+`run` prints `RUN_DIR=`, `SURVIVING_PATCHES=` and `PUBLISH=` lines at the end
+for scripts. It exits 0 when a patch survives or an `--always-publish` review
+commit was made, and 1 when nothing survives or the regression check fails.
 
 ## Model selection
 
@@ -164,7 +187,7 @@ auto-routed via heuristics.
 |---|---|---|
 | `anthropic/claude-opus-4-7` | Anthropic API | bare `claude-*` |
 | `openai/gpt-4o`, `openai/o4-mini` | OpenAI API | bare `gpt-*`, `o[1-9]-*` |
-| `ollama/llama3.1:8b` | Ollama Cloud (default) or self-hosted | none — always prefix |
+| `ollama/glm-5.2` | Ollama Cloud (default) or self-hosted | none — always prefix |
 
 Each provider reads one env var:
 - `ANTHROPIC_API_KEY` for Anthropic
@@ -175,25 +198,29 @@ Each provider reads one env var:
 
 ## Configuration
 
-Most flags can be persisted in `spinwright.toml` (referenced via `--config`).
-The full schema lives in [`SPEC.md`](./SPEC.md) §9; the useful subset:
+Most flags can be persisted in `spinwright.toml` (referenced via `--config`;
+there is no automatic discovery). The full schema lives in
+[`SPEC.md`](./SPEC.md) §9; the useful subset, shown with its defaults:
 
 ```toml
 [corpus]
 dir = "spinwright"           # where extracted harnesses live in the target repo
 
 [test_selection]
-slow_threshold_seconds = 0.1
+slow_threshold_seconds = 0.001
 
 [measurement]
 improvement_threshold = 0.20
+walltime_repeats = 3
 
 [budget]
-max_patches_proposed = 10
-max_extraction_turns = 30
+max_patches_proposed = 1     # optimization iterations per `run`
+max_extraction_turns = 100   # turn cap per LLM conversation
+max_wall_clock_minutes = 15
+tokens_per_run = 2_000_000
 
 [models]
-model = "claude-opus-4-7"    # or "openai/gpt-4o", "ollama/llama3.1:8b"
+model = "claude-opus-4-7"    # or "openai/gpt-4o", "ollama/glm-5.2"
 ```
 
 ## End-to-end local recipe
@@ -206,7 +233,7 @@ WS=$(spinwright prep https://github.com/static-frame/static-frame \
 NID=$(spinwright candidates "$WS" --test-path static_frame/test/unit --nodeids | head -1)
 spinwright extract "$WS" --test "$NID"
 
-STEM=$(basename "$NID" | tr ':' '_')   # rough; `extract` prints the exact stem
+STEM=$(python -c "from spinwright.extraction.extract import sanitize_test_id; print(sanitize_test_id('$NID'))")
 spinwright measure  "$WS" --extraction "$STEM"
 spinwright run      "$WS" --extraction "$STEM" --test-path static_frame/test/unit
 cat ./spinwright-runs/run_*/PR.md
@@ -226,11 +253,9 @@ stub.
 2. Drop the caller stub from
    [`examples/github-action.yml`](./examples/github-action.yml) at
    `.github/workflows/spinwright.yml` in the target repo.
-3. Replace the `OWNER` placeholder (twice — in `uses:` and in
-   `spinwright_install_spec`) with the GitHub org/user hosting the spinwright
-   fork you trust.
-4. Pin the `@ref` (e.g. `@v0.2.0`) once you cut a release so workflow updates
-   don't silently change CI behavior.
+3. The stub's `uses:` is pinned to a release tag (e.g. `@v1.1.0`). The
+   workflow at that tag installs the matching spinwright version from PyPI,
+   so workflow and package always agree; bump the tag to upgrade.
 
 ### Triggering
 
@@ -243,11 +268,18 @@ tab). Useful inputs:
 | `test_path` | blank | Repo-relative subtree; scopes BOTH auto-select AND the regression check |
 | `requirements` | blank | Repo-relative path to a requirements file, forwarded to `prep -r` |
 | `extras` | blank | Comma-separated `[project.optional-dependencies]` extras |
-| `model` | blank ⇒ config default | e.g. `openai/gpt-4o`, `ollama/llama3.1:8b` |
+| `model` | blank ⇒ config default | e.g. `openai/gpt-4o`, `ollama/glm-5.2` |
+| `always_publish` | false | Open a review PR even when no patch clears the gate |
+
+The reusable workflow also accepts `skip_regression` (default **true**, since
+full suites are slow and flaky in CI), `ollama_host` (self-hosted Ollama URL;
+blank ⇒ Ollama Cloud), `python_version` (default 3.14) and
+`spinwright_install_spec`; pass them from the stub's `with:` block if needed.
+The Action uses `slow_threshold_seconds = 0.05` for auto-selection.
 
 The workflow runs on `ubuntu-latest` with valgrind, picks up the right API
 key based on the model spec, runs the pipeline, opens a PR via `gh pr create`
-on success, and uploads the per-run artifacts (`PR.md` + `run_summary.json`)
+when there is a surviving patch (or an `always_publish` review commit), and uploads the per-run artifacts (`PR.md` + `run_summary.json`)
 either way.
 
 ### Caveats
@@ -259,7 +291,9 @@ either way.
   workflow fetches commits from spinwright's working branch into the
   actions/checkout-authenticated copy, then pushes from there. This keeps
   spinwright out of CI git-auth handling.
-- **PyPI install spec.** Currently the caller stub passes
-  `spinwright_install_spec: 'git+https://github.com/OWNER/spinwright.git@main'`.
-  Once spinwright is on PyPI, delete that line — the default is just
-  `spinwright`.
+- **Running a fork or unreleased code.** Point `uses:` at your fork or ref
+  and pass `spinwright_install_spec:
+  'git+https://github.com/<owner>/spinwright.git@<ref>'` so the installed
+  package matches the workflow. Mixing a newer workflow with an older PyPI
+  release breaks: e.g. the `@main` workflow relies on `--always-publish`
+  and the `PUBLISH=` line, which 1.0.0 lacks.

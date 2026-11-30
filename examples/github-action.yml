@@ -8,15 +8,18 @@
 # Required repository secrets (only the one(s) for your chosen model):
 #   ANTHROPIC_API_KEY  — required if model is `anthropic/...` (or bare `claude-*`).
 #   OPENAI_API_KEY     — required if model is `openai/...` (or bare `gpt-*`/`o[1-9]-*`).
+#   OLLAMA_API_KEY     — required if model is `ollama/...` (hosted Ollama Cloud,
+#                        https://ollama.com, is the default endpoint).
 #   GITHUB_TOKEN       — auto-provided by Actions, no setup needed.
-# Ollama runs locally on the runner; no secret needed for `ollama/...`.
+# To target a self-hosted Ollama server instead (no key needed), pass the
+# reusable workflow's `ollama_host` input (see the commented line under `with:`).
 #
 # Customization:
-#   - Replace `OWNER` (twice) with the GitHub org/user that hosts the
-#     spinwright fork you trust.
-#   - Pin the `@ref` to a release tag (e.g. `@v0.1.0`) in production so
-#     pipeline updates don't silently change CI behavior.
-#   - Once spinwright is on PyPI, drop the `spinwright_install_spec` line.
+#   - `uses:` is pinned to a release tag; the workflow at that tag installs
+#     the matching spinwright version from PyPI. Bump the tag to upgrade.
+#   - To run a fork or an unreleased commit, point `uses:` at it and add
+#     `spinwright_install_spec: 'git+https://github.com/<owner>/spinwright.git@<ref>'`
+#     under `with:`.
 
 name: spinwright
 
@@ -40,7 +43,7 @@ on:
         required: false
         default: ""
       model:
-        description: "Model spec (e.g. anthropic/claude-opus-4-7, openai/gpt-4o, ollama/llama3.1:8b). Blank = config default."
+        description: "Model spec (e.g. anthropic/claude-opus-4-7, openai/gpt-4o, ollama/glm-5.2). Blank = config default."
         required: false
         default: ""
       always_publish:
@@ -50,7 +53,7 @@ on:
         default: false
 jobs:
   optimize:
-    uses: spinwright/spinwright/.github/workflows/optimize.yml@main
+    uses: spinwright/spinwright/.github/workflows/optimize.yml@v1.1.0
     with:
       test:         ${{ inputs.test }}
       test_path:    ${{ inputs.test_path }}
@@ -58,12 +61,12 @@ jobs:
       extras:       ${{ inputs.extras }}
       model:        ${{ inputs.model }}
       always_publish: ${{ inputs.always_publish }}
-      # Remove this line once `pip install spinwright` works.
-      spinwright_install_spec: 'git+https://github.com/spinwright/spinwright.git@main'
+      # Self-hosted Ollama endpoint; omit to use Ollama Cloud.
+      # ollama_host: 'http://10.0.0.5:11434'
     secrets:
       # Forward all three. Only the one matching your chosen model must be
-      # set as a repository secret. Local Ollama (default) needs none —
-      # hosted Ollama needs OLLAMA_API_KEY plus an `ollama_host` input.
+      # set as a repository secret. Ollama Cloud (the default for ollama/)
+      # needs OLLAMA_API_KEY; a self-hosted `ollama_host` needs none.
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}

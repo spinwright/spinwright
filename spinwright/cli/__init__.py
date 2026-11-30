@@ -17,8 +17,6 @@ _MODEL_HELP = (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="spinwright")
-    parser.add_argument("--verbose", "-v", action="store_true")
-    parser.add_argument("--quiet", "-q", action="store_true")
 
     sub = parser.add_subparsers(dest="command", required=True)
 

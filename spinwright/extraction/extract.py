@@ -170,12 +170,23 @@ def sanitize_test_id(nodeid: str) -> str:
     Strips parametrize ``[...]`` suffixes since one extraction covers all
     parameter values (parametrized tests are ineligible at the AST stage
     anyway, but the function stays robust).
+
+    Harnesses live in the target repo, so the name must not match pytest's
+    default ``python_files`` patterns (``test_*.py`` / ``*_test.py``) or the
+    target's own test run would collect them. A leading ``test_`` gets an
+    ``sw_`` prefix (``test_foo.py::test_bar`` → ``sw_test_foo__test_bar``) and
+    a trailing ``_test`` gets an ``_sw`` suffix.
     """
     rel_path, *parts = nodeid.split("::")
     parts = [p.split("[", 1)[0] for p in parts]
     rel_path = rel_path.removesuffix(".py")
     pieces = [rel_path, *parts]
-    return "__".join(_SANITIZE_RE.sub("_", p).strip("_") for p in pieces)
+    name = "__".join(_SANITIZE_RE.sub("_", p).strip("_") for p in pieces)
+    if name.startswith("test_") or name == "test":
+        name = f"sw_{name}"
+    if name.endswith("_test"):
+        name = f"{name}_sw"
+    return name
 
 
 def _ensure_init_py(directory: Path) -> None:

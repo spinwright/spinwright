@@ -69,17 +69,24 @@ on:
         default: ""
         description: |
           Model spec, e.g. 'anthropic/claude-opus-4-7', 'openai/gpt-4o',
-          'ollama/llama3.1:8b'. If blank, falls back to whatever the
+          'ollama/glm-5.2'. If blank, falls back to whatever the
           target's spinwright.toml configures (default: claude-opus-4-7).
           The matching API key secret must be set: ANTHROPIC_API_KEY for
-          anthropic/, OPENAI_API_KEY for openai/, none for ollama/.
+          anthropic/, OPENAI_API_KEY for openai/, OLLAMA_API_KEY for
+          ollama/ on Ollama Cloud (none when `ollama_host` points at a
+          self-hosted server).
       spinwright_install_spec:
         type: string
         required: false
-        default: "spinwright"
+        # Keep in lockstep with spinwright.__version__ (enforced by
+        # tests/test_release.py) so a caller pinned to this workflow's tag
+        # installs the matching package, not whatever PyPI has newest.
+        default: "spinwright==1.1.0"
         description: |
-          Argument passed to `pip install`. Default 'spinwright' assumes PyPI.
-          For pre-PyPI: 'git+https://github.com/<owner>/spinwright.git@<ref>'.
+          Argument passed to `pip install`. Defaults to the PyPI release that
+          matches this workflow version. Override with e.g.
+          'git+https://github.com/<owner>/spinwright.git@<ref>' to run a fork
+          or an unreleased commit.
       python_version:
         type: string
         required: false
@@ -103,7 +110,7 @@ on:
         description: "OpenAI API key (required when model uses openai/)."
       OLLAMA_API_KEY:
         required: false
-        description: "Ollama API key (required for hosted Ollama; ignored locally)."
+        description: "Ollama API key (required for Ollama Cloud, the default; not needed for a self-hosted ollama_host)."
 
 permissions:
   contents: write

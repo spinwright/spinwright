@@ -75,9 +75,10 @@ def run_loop(
       2. Pick the hottest user-code function (under ``ws.repo_dir``) whose
          explored_key isn't in the ``explored`` set yet.
       3. Run ``optimize_once`` with that focus_hint.
-      4. If accepted: record, refresh baseline to the candidate's measurements,
-         continue.
-      5. If rejected: add the focus to ``explored``, continue.
+      4. Add the focus to ``explored`` (accepted or not, so it isn't
+         re-selected).
+      5. If accepted: record, refresh baseline to the candidate's
+         measurements. Continue.
 
     Stops when:
       - No candidate survives the explored filter.
@@ -211,6 +212,9 @@ def run_loop(
         )
         iterations.append(result)
         spent_tokens += _conversation_tokens(result.conversation)
+        # Mark the focus explored whatever the outcome, so an accepted focus
+        # isn't re-selected on the next iteration.
+        explored.append(focus.explored_key)
 
         if result.accepted:
             accepted_indices.append(i)
@@ -229,7 +233,6 @@ def run_loop(
                 f"{time.monotonic() - start_monotonic:.0f}s elapsed"
             )
         else:
-            explored.append(focus.explored_key)
             reason = (
                 (result.rejection_reason or "").splitlines()[0]
                 if result.rejection_reason

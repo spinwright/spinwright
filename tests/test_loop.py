@@ -463,6 +463,50 @@ def test_loop_stops_on_token_budget(tmp_path: Path):
     assert result.spent_tokens == 1200
 
 
+def test_loop_marks_accepted_focus_explored(tmp_path: Path, monkeypatch):
+    """An accepted focus is added to ``explored`` so the next iteration moves
+    on instead of re-selecting it."""
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = _cfg(max_iters=2)
+    foci = []
+
+    def _fake_optimize_once(*, focus_hint, extraction_path, **kwargs):
+        foci.append(focus_hint.explored_key)
+        return loop.OptimizationResult(
+            accepted=True,
+            nodeid_or_extraction=str(extraction_path),
+            baseline_walltime=None,
+            candidate_walltime=None,
+            baseline_callgrind=None,
+            candidate_callgrind=None,
+            candidate_verify=None,
+            relative_improvement=0.5,
+            relative_walltime_improvement=0.5,
+            relative_callgrind_improvement=None,
+            gate_metric="walltime_median",
+            threshold=0.2,
+            diff="",
+            commit_sha=None,
+            rejection_reason=None,
+            conversation=None,
+            extraction_path=extraction_path,
+        )
+
+    monkeypatch.setattr(loop, "optimize_once", _fake_optimize_once)
+    result = loop.run_loop(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        provider=FakeClient(),
+        model="claude-test",
+    )
+    assert result.success
+    assert len(foci) == 2
+    assert result.accepted_count == 2
+    assert result.explored == foci
+    assert len(set(foci)) == len(foci)
+
+
 # def test_loop_stops_on_wall_clock(tmp_path: Path):
 #     """Elapsed wall-clock past budget.max_wall_clock_minutes halts the loop
 #     before the next iteration starts, and the patch accepted by the iteration

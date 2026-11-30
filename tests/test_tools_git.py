@@ -59,6 +59,48 @@ def test_git_revert_all_resets_tracked_files_only(tmp_path: Path):
     assert not any("fresh.py" in p for p in result.reverted_paths)
 
 
+def test_git_untracked_lists_new_source_files_only(tmp_path: Path):
+    workspace, repo = _init_repo(tmp_path)
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "fast.py").write_text("x = 1\n")
+    (repo / "pkg" / "__pycache__").mkdir()
+    (repo / "pkg" / "__pycache__" / "fast.cpython-314.pyc").write_bytes(b"")
+    (repo / "out.prof").write_bytes(b"")
+    assert git.git_untracked(repo) == {"pkg/fast.py"}
+
+
+def test_git_diff_includes_new_paths(tmp_path: Path):
+    workspace, repo = _init_repo(tmp_path)
+    (repo / "src.py").write_text("from helper import f\n")
+    (repo / "helper.py").write_text("def f():\n    return 1\n")
+    # Without new_paths the untracked module is invisible.
+    assert "helper.py" not in git.git_diff(repo)
+    diff = git.git_diff(repo, ["helper.py"])
+    assert "diff --git a/helper.py b/helper.py" in diff
+    assert "new file mode" in diff
+    assert "+def f():" in diff
+
+
+def test_git_revert_all_removes_new_paths(tmp_path: Path):
+    workspace, repo = _init_repo(tmp_path)
+    (repo / "src.py").write_text("mutated\n")
+    (repo / "helper.py").write_text("new\n")
+    (repo / "keep.py").write_text("unrelated untracked\n")
+    git.git_diff(repo, ["helper.py"])  # marks helper.py intent-to-add
+    result = git.git_revert_all(repo, ["helper.py"])
+    assert not (repo / "helper.py").exists()
+    assert (repo / "keep.py").exists()
+    assert any("helper.py" in p for p in result.reverted_paths)
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert status.splitlines() == ["?? keep.py"]
+
+
 def test_git_revert_all_on_clean_tree_is_noop(tmp_path: Path):
     workspace, repo = _init_repo(tmp_path)
     result = git.git_revert_all(repo)
