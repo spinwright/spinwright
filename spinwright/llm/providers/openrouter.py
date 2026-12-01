@@ -34,6 +34,7 @@ class OpenRouterProvider(OpenAIProvider):
     """OpenRouter via the openai-compat endpoint at ``OPENROUTER_BASE_URL``."""
 
     name = "openrouter"
+    max_tokens_param = "max_tokens"  # OpenRouter's documented field
 
     def __init__(self, api_key: str) -> None:
         super().__init__(

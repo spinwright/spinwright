@@ -46,6 +46,27 @@ def test_measure_returns_sensible_walltime(tmp_path: Path):
     assert wt.best_seconds > 0
     assert wt.median_seconds >= wt.best_seconds
     assert wt.stddev_seconds >= 0
+    assert wt.peak_memory_bytes is not None
+
+
+def test_measure_reports_peak_memory_of_one_run(tmp_path: Path):
+    """A run() that allocates ~8 MB must report a peak at least that large."""
+    ext = _write_extraction(
+        tmp_path,
+        """
+        def setup():
+            return {}
+
+        def run(state):
+            state['_buf'] = bytearray(8 * 1024 * 1024)
+            state['_buf'] = None
+
+        def verify(state):
+            pass
+    """,
+    )
+    wt, _ = walltime.measure(PY, ext, repeats=1)
+    assert wt.peak_memory_bytes >= 8 * 1024 * 1024
 
 
 def test_measure_reports_verify_failure_without_raising(tmp_path: Path):

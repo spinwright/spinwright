@@ -49,14 +49,33 @@ class BudgetConfig:
     tokens_per_run: int = 2_000_000
     max_patches_proposed: int = 1  # was 10
     max_wall_clock_minutes: int = 15
-    max_extraction_turns: int = 100
+    max_extraction_turns: int = 100  # turn cap per conversation (any role)
+    max_worker_delegations: int = 4  # delegate_to_worker calls per attempt
+    max_extraction_revisions: int = 1  # worker revisions after supervisor review
+
+
+DEFAULT_SUPERVISOR_MODEL = "anthropic/claude-opus-5-5"
+DEFAULT_WORKER_MODEL = "anthropic/claude-haiku-5-5"
 
 
 @dataclass(frozen=True)
 class ModelConfig:
-    # The single model used for all LLM agent work (extraction + optimization).
-    # Overridable per-invocation via the CLI ``--model`` flag.
-    model: str = "claude-opus-4-7"
+    # Two roles, each any ``provider/model`` spec:
+    #   supervisor — analysis, delegation, and reviews (a strong model)
+    #   worker     — writes code and runs tools (a cheap model)
+    # ``model`` is shorthand that sets both. Precedence per role:
+    # role key > model > built-in default. CLI flags override all of these.
+    supervisor: str = ""
+    worker: str = ""
+    model: str = ""
+
+    @property
+    def supervisor_spec(self) -> str:
+        return self.supervisor or self.model or DEFAULT_SUPERVISOR_MODEL
+
+    @property
+    def worker_spec(self) -> str:
+        return self.worker or self.model or DEFAULT_WORKER_MODEL
 
 
 @dataclass(frozen=True)

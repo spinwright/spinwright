@@ -6,8 +6,12 @@ import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import pytest
 from typing import Any
 
+from tests.agent_script import delegated, review_turns, text_turn, tool_turn
+from spinwright.llm.factory import ModelRoles
 from spinwright import config as cfg_mod
 from spinwright.measurement.types import WalltimeResult
 from spinwright.optimization import optimize
@@ -247,57 +251,67 @@ def test_diff_paths_parses_diff_git_lines(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-# def test_accepted_when_improvement_exceeds_threshold(tmp_path: Path):
-#     ws, ext_path = _make_workspace(tmp_path)
-#     cfg = _cfg(threshold=0.20, repeats=3)
-#     target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
+@pytest.mark.slow
+def test_accepted_when_improvement_exceeds_threshold(tmp_path: Path):
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = _cfg(threshold=0.20, repeats=3)
+    target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
 
-#     client = FakeClient()
-#     client.messages.queue(
-#         FakeMessage(
-#             content=[
-#                 FakeToolUse(
-#                     id="tu_1",
-#                     name="edit_file",
-#                     input={
-#                         "path": target_file,
-#                         "old_string": _FAST_TARGET_REPLACEMENT[0],
-#                         "new_string": _FAST_TARGET_REPLACEMENT[1],
-#                     },
-#                 )
-#             ],
-#             stop_reason="tool_use",
-#         ),
-#         FakeMessage(
-#             content=[FakeText(text="removed the sleep")], stop_reason="end_turn"
-#         ),
-#     )
+    client = FakeClient()
+    client.messages.queue(
+        *delegated(
+            FakeMessage(
+                content=[
+                    FakeToolUse(
+                        id="tu_1",
+                        name="edit_file",
+                        input={
+                            "path": target_file,
+                            "old_string": _FAST_TARGET_REPLACEMENT[0],
+                            "new_string": _FAST_TARGET_REPLACEMENT[1],
+                        },
+                    )
+                ],
+                stop_reason="tool_use",
+            ),
+            FakeMessage(
+                content=[FakeText(text="removed the sleep")], stop_reason="end_turn"
+            ),
+            review="recommend",
+        )
+    )
 
-#     result = optimize.optimize_once(
-#         ws=ws,
-#         extraction_path=ext_path,
-#         config=cfg,
-#         provider=client,
-#         model="claude-test",
-#     )
-#     assert result.accepted, result.rejection_reason
-#     assert result.commit_sha is not None
-#     assert result.relative_improvement is not None
-#     assert result.relative_improvement > 0.20
-#     assert "time.sleep" in result.diff
-#     # The commit lands on the working branch
-#     log = (
-#         subprocess.run(
-#             ["git", "-C", str(ws.repo_dir), "log", "--oneline"],
-#             capture_output=True,
-#             text=True,
-#             check=True,
-#         )
-#         .stdout.strip()
-#         .splitlines()
-#     )
-#     assert len(log) == 2
-#     assert "spinwright: optimize" in log[0]
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.accepted, result.rejection_reason
+    assert result.commit_sha is not None
+    assert result.relative_improvement is not None
+    assert result.relative_improvement > 0.20
+    assert "time.sleep" in result.diff
+    # Supervisor delegated once; the worker's conversation is recorded; the
+    # advisory review ran; peak memory was measured for both sides.
+    assert len(result.worker_conversations) == 1
+    assert result.review is not None and result.review.verdict == "recommend"
+    assert result.baseline_walltime.peak_memory_bytes is not None
+    assert result.candidate_walltime.peak_memory_bytes is not None
+    assert not client.messages.responses
+    # The commit lands on the working branch
+    log = (
+        subprocess.run(
+            ["git", "-C", str(ws.repo_dir), "log", "--oneline"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        .stdout.strip()
+        .splitlines()
+    )
+    assert len(log) == 2
+    assert "spinwright: optimize" in log[0]
 
 
 # ---------------------------------------------------------------------------
@@ -305,24 +319,24 @@ def test_diff_paths_parses_diff_git_lines(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-# def test_no_edits_rejects_without_revert(tmp_path: Path):
-#     ws, ext_path = _make_workspace(tmp_path)
-#     cfg = _cfg()
-#     client = FakeClient()
-#     client.messages.queue(
-#         FakeMessage(content=[FakeText(text="nothing to do")], stop_reason="end_turn"),
-#     )
-#     result = optimize.optimize_once(
-#         ws=ws,
-#         extraction_path=ext_path,
-#         config=cfg,
-#         provider=client,
-#         model="claude-test",
-#     )
-#     assert not result.accepted
-#     assert "without applying any edits" in (result.rejection_reason or "")
-#     assert result.candidate_walltime is None  # never re-measured
-#     assert result.commit_sha is None
+@pytest.mark.slow
+def test_no_edits_rejects_without_revert(tmp_path: Path):
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = _cfg()
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(content=[FakeText(text="nothing to do")], stop_reason="end_turn"),
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert not result.accepted
+    assert "without applying any edits" in (result.rejection_reason or "")
+    assert result.candidate_walltime is None  # never re-measured
+    assert result.commit_sha is None
 
 
 # ---------------------------------------------------------------------------
@@ -336,45 +350,47 @@ _BROKEN_REPLACEMENT = (
 )
 
 
-# def test_broken_verify_rejects_and_reverts(tmp_path: Path):
-#     ws, ext_path = _make_workspace(tmp_path)
-#     cfg = _cfg()
-#     target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
+@pytest.mark.slow
+def test_broken_verify_rejects_and_reverts(tmp_path: Path):
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = _cfg()
+    target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
 
-#     client = FakeClient()
-#     client.messages.queue(
-#         FakeMessage(
-#             content=[
-#                 FakeToolUse(
-#                     id="tu_1",
-#                     name="edit_file",
-#                     input={
-#                         "path": target_file,
-#                         "old_string": _BROKEN_REPLACEMENT[0],
-#                         "new_string": _BROKEN_REPLACEMENT[1],
-#                     },
-#                 )
-#             ],
-#             stop_reason="tool_use",
-#         ),
-#         FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
-#     )
+    client = FakeClient()
+    client.messages.queue(
+        *delegated(
+            FakeMessage(
+                content=[
+                    FakeToolUse(
+                        id="tu_1",
+                        name="edit_file",
+                        input={
+                            "path": target_file,
+                            "old_string": _BROKEN_REPLACEMENT[0],
+                            "new_string": _BROKEN_REPLACEMENT[1],
+                        },
+                    )
+                ],
+                stop_reason="tool_use",
+            ),
+            FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
+        )
+    )
 
-#     original = (ws.repo_dir / "target_pkg" / "__init__.py").read_text()
-#     result = optimize.optimize_once(
-#         ws=ws,
-#         extraction_path=ext_path,
-#         config=cfg,
-#         provider=client,
-#         model="claude-test",
-#     )
-#     assert not result.accepted
-#     assert result.candidate_verify is not None
-#     assert result.candidate_verify.passed is False
-#     assert "verify" in (result.rejection_reason or "").lower()
-#     # File restored to HEAD
-#     assert (ws.repo_dir / "target_pkg" / "__init__.py").read_text() == original
-#     assert result.reverted_paths
+    original = (ws.repo_dir / "target_pkg" / "__init__.py").read_text()
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert not result.accepted
+    assert result.candidate_verify is not None
+    assert result.candidate_verify.passed is False
+    assert "verify" in (result.rejection_reason or "").lower()
+    # File restored to HEAD
+    assert (ws.repo_dir / "target_pkg" / "__init__.py").read_text() == original
+    assert result.reverted_paths
 
 
 # ---------------------------------------------------------------------------
@@ -382,54 +398,116 @@ _BROKEN_REPLACEMENT = (
 # ---------------------------------------------------------------------------
 
 
-# _SLOWER_REPLACEMENT = (
-#     "return sum(i * i for i in range(n))",
-#     # Add an extra small sleep so candidate is even slower than baseline.
-#     "time.sleep(0.003)\n    return sum(i * i for i in range(n))",
-# )
+_SLOWER_REPLACEMENT = (
+    "return sum(i * i for i in range(n))",
+    # Add an extra small sleep so candidate is even slower than baseline.
+    "time.sleep(0.003)\n    return sum(i * i for i in range(n))",
+)
 
 
-# def test_slowing_edit_rejected_and_reverted(tmp_path: Path):
-#     ws, ext_path = _make_workspace(tmp_path)
-#     cfg = _cfg(threshold=0.20, repeats=3)
-#     target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
+@pytest.mark.slow
+def test_slowing_edit_rejected_and_reverted(tmp_path: Path):
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = _cfg(threshold=0.20, repeats=3)
+    target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
 
-#     client = FakeClient()
-#     client.messages.queue(
-#         FakeMessage(
-#             content=[
-#                 FakeToolUse(
-#                     id="tu_1",
-#                     name="edit_file",
-#                     input={
-#                         "path": target_file,
-#                         "old_string": _SLOWER_REPLACEMENT[0],
-#                         "new_string": _SLOWER_REPLACEMENT[1],
-#                     },
-#                 )
-#             ],
-#             stop_reason="tool_use",
-#         ),
-#         FakeMessage(
-#             content=[FakeText(text="made it slower oops")], stop_reason="end_turn"
-#         ),
-#     )
+    client = FakeClient()
+    client.messages.queue(
+        *delegated(
+            FakeMessage(
+                content=[
+                    FakeToolUse(
+                        id="tu_1",
+                        name="edit_file",
+                        input={
+                            "path": target_file,
+                            "old_string": _SLOWER_REPLACEMENT[0],
+                            "new_string": _SLOWER_REPLACEMENT[1],
+                        },
+                    )
+                ],
+                stop_reason="tool_use",
+            ),
+            FakeMessage(
+                content=[FakeText(text="made it slower oops")], stop_reason="end_turn"
+            ),
+            review="not_recommended",
+        )
+    )
 
-#     original = (ws.repo_dir / "target_pkg" / "__init__.py").read_text()
-#     result = optimize.optimize_once(
-#         ws=ws,
-#         extraction_path=ext_path,
-#         config=cfg,
-#         provider=client,
-#         model="claude-test",
-#     )
-#     assert not result.accepted
-#     assert result.candidate_verify is not None
-#     assert (
-#         result.candidate_verify.passed is True
-#     )  # verify still passes — it's just slower
-#     assert result.relative_improvement is not None
-#     assert result.relative_improvement < 0.20
-#     assert "threshold" in (result.rejection_reason or "")
-#     # File restored
-#     assert (ws.repo_dir / "target_pkg" / "__init__.py").read_text() == original
+    original = (ws.repo_dir / "target_pkg" / "__init__.py").read_text()
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert not result.accepted
+    assert result.candidate_verify is not None
+    assert (
+        result.candidate_verify.passed is True
+    )  # verify still passes — it's just slower
+    assert result.relative_improvement is not None
+    assert result.relative_improvement < 0.20
+    assert "threshold" in (result.rejection_reason or "")
+    # File restored
+    assert (ws.repo_dir / "target_pkg" / "__init__.py").read_text() == original
+    # The advisory review ran on the measured (rejected) candidate and did
+    # not change the outcome.
+    assert result.review is not None and result.review.verdict == "not_recommended"
+    assert not client.messages.responses
+
+
+# ---------------------------------------------------------------------------
+# Delegation: cap on worker calls; new files are part of the patch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.slow
+def test_delegation_cap_and_new_file_in_patch(tmp_path: Path):
+    """With max_worker_delegations=1, a second delegate_to_worker call returns
+    an error without running the worker. A new module the worker writes shows
+    up in the diff and is deleted when the attempt is rejected."""
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = cfg_mod.from_dict(
+        {
+            "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
+            "budget": {"max_extraction_turns": 6, "max_worker_delegations": 1},
+        }
+    )
+    helper = ws.repo_dir / "target_pkg" / "_helper.py"
+    client = FakeClient()
+    client.messages.queue(
+        tool_turn("delegate_to_worker", {"task": "add a helper"}, tool_id="d1"),
+        tool_turn(
+            "write_file",
+            {"path": str(helper), "content": "def helper():\n    return 1\n"},
+            tool_id="w1",
+        ),
+        text_turn("added _helper.py"),
+        tool_turn("delegate_to_worker", {"task": "one more"}, tool_id="d2"),
+        text_turn("done"),
+        *review_turns("neutral"),
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert len(result.worker_conversations) == 1
+    # The supervisor's turn after the second delegate call saw the cap error.
+    tool_results = str(client.messages.calls[4]["messages"][-1])
+    assert "delegation limit reached" in tool_results
+    assert "diff --git a/target_pkg/_helper.py b/target_pkg/_helper.py" in result.diff
+    assert not result.accepted  # no speedup
+    assert result.review is not None and result.review.verdict == "neutral"
+    assert not helper.exists()  # rejected → new file removed
+    status = subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "_helper.py" not in status
+    assert not client.messages.responses

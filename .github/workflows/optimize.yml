@@ -63,15 +63,32 @@ on:
           tested-but-unaccepted change is committed and published for review.
           Useful when comparing models — you see what each one tried and why,
           even on a non-improvement. Default false (only publish on a win).
+      supervisor_model:
+        type: string
+        required: false
+        default: ""
+        description: |
+          Model for analysis, delegation and reviews (a strong model), e.g.
+          'anthropic/claude-opus-5-5'. Blank ⇒ `model`, else the config's
+          [models] supervisor (default anthropic/claude-opus-5-5).
+      worker_model:
+        type: string
+        required: false
+        default: ""
+        description: |
+          Model that writes code and runs tools (a cheap model), e.g.
+          'anthropic/claude-haiku-5-5' or 'ollama/glm-5.2'. Blank ⇒ `model`,
+          else the config's [models] worker (default anthropic/claude-haiku-5-5).
       model:
         type: string
         required: false
         default: ""
         description: |
-          Model spec, e.g. 'anthropic/claude-opus-4-7', 'openai/gpt-4o',
-          'ollama/glm-5.2', 'openrouter/anthropic/claude-sonnet-4.6'. If blank, falls back to whatever the
-          target's spinwright.toml configures (default: claude-opus-4-7).
-          The matching API key secret must be set: ANTHROPIC_API_KEY for
+          Shorthand that sets BOTH roles to one model spec, e.g.
+          'anthropic/claude-opus-5-5', 'openai/gpt-5-mini', 'ollama/glm-5.2',
+          'openrouter/anthropic/claude-sonnet-4.6'. supervisor_model /
+          worker_model take precedence over it. Each role's API key secret
+          must be set: ANTHROPIC_API_KEY for
           anthropic/, OPENAI_API_KEY for openai/, OPENROUTER_API_KEY for
           openrouter/, OLLAMA_API_KEY for
           ollama/ on Ollama Cloud (none when `ollama_host` points at a
@@ -217,6 +234,12 @@ jobs:
           if [ -n "${{ inputs.model }}" ]; then
             EXTRACT_ARGS+=(--model "${{ inputs.model }}")
           fi
+          if [ -n "${{ inputs.supervisor_model }}" ]; then
+            EXTRACT_ARGS+=(--supervisor-model "${{ inputs.supervisor_model }}")
+          fi
+          if [ -n "${{ inputs.worker_model }}" ]; then
+            EXTRACT_ARGS+=(--worker-model "${{ inputs.worker_model }}")
+          fi
           spinwright extract "${EXTRACT_ARGS[@]}"
 
       - name: Compute extraction stem
@@ -245,6 +268,12 @@ jobs:
           )
           if [ -n "${{ inputs.model }}" ]; then
             RUN_ARGS+=(--model "${{ inputs.model }}")
+          fi
+          if [ -n "${{ inputs.supervisor_model }}" ]; then
+            RUN_ARGS+=(--supervisor-model "${{ inputs.supervisor_model }}")
+          fi
+          if [ -n "${{ inputs.worker_model }}" ]; then
+            RUN_ARGS+=(--worker-model "${{ inputs.worker_model }}")
           fi
           # Same test_path that scoped candidate auto-selection earlier in
           # the workflow also scopes the regression check, so a single input

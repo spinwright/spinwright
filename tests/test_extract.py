@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from spinwright.llm.factory import ModelRoles
 from spinwright import config as cfg_mod
 from spinwright.extraction import extract
 from spinwright.repo.workspace import Workspace
@@ -268,14 +269,14 @@ def test_happy_path_writes_commits_and_succeeds(tmp_path: Path):
             stop_reason="tool_use",
         ),
         FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
+        *_extraction_review("approve", "Faithful to the test."),
     )
 
     result = extract.extract(
         ws=ws,
         nodeid="tests/test_mod.py::test_sum_of_squares",
         config=cfg,
-        provider=client,
-        model="claude-test",
+        models=ModelRoles.same(client, "claude-test"),
     )
 
     assert result.success, result.failure_reason
@@ -284,10 +285,135 @@ def test_happy_path_writes_commits_and_succeeds(tmp_path: Path):
     assert result.notes_path is not None and result.notes_path.exists()
     assert result.commit_sha is not None
     assert result.sanity_passed
-    # NOTES.md contains commit SHA + nodeid + date
+    # NOTES.md contains commit SHA + nodeid + date + the supervisor review
     notes = result.notes_path.read_text()
     assert "test_sum_of_squares" in notes
     assert ws.base_sha in notes
+    assert [r.verdict for r in result.reviews] == ["approve"]
+    assert "Verdict: **approve**" in notes
+    assert "Faithful to the test." in notes
+    assert not client.messages.responses  # every scripted turn consumed
+
+
+def _extraction_review(verdict: str, feedback: str) -> list[FakeMessage]:
+    """Supervisor turns: submit_extraction_review, then end the turn."""
+    return [
+        FakeMessage(
+            content=[
+                FakeToolUse(
+                    id=f"rv_{verdict}",
+                    name="submit_extraction_review",
+                    input={"verdict": verdict, "feedback": feedback},
+                )
+            ],
+            stop_reason="tool_use",
+        ),
+        FakeMessage(content=[FakeText(text="reviewed")], stop_reason="end_turn"),
+    ]
+
+
+_REVISED_EXTRACTION = _GOOD_EXTRACTION.replace("range(100)", "range(1000)")
+
+
+def test_review_revise_triggers_worker_revision_then_approve(tmp_path: Path):
+    """Supervisor asks for a revision; the worker revises; the second review
+    approves. Both reviews and the revision conversation are recorded."""
+    ws = _make_workspace(tmp_path, _DEFAULT_TEST)
+    cfg = _config()
+    target = str(
+        (
+            ws.repo_dir / "extractions" / "tests_test_mod__test_sum_of_squares.py"
+        ).resolve()
+    )
+
+    def _write(content: str, tu_id: str) -> list[FakeMessage]:
+        return [
+            FakeMessage(
+                content=[
+                    FakeToolUse(
+                        id=tu_id,
+                        name="write_file",
+                        input={"path": target, "content": content.lstrip("\n")},
+                    )
+                ],
+                stop_reason="tool_use",
+            ),
+            FakeMessage(content=[FakeText(text="written")], stop_reason="end_turn"),
+        ]
+
+    client = FakeClient()
+    client.messages.queue(
+        *_write(_GOOD_EXTRACTION, "w1"),
+        *_extraction_review("revise", "Use a larger input (1000 items)."),
+        *_write(_REVISED_EXTRACTION, "w2"),
+        *_extraction_review("approve", "Now representative."),
+    )
+    result = extract.extract(
+        ws=ws,
+        nodeid="tests/test_mod.py::test_sum_of_squares",
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.success, result.failure_reason
+    assert [r.verdict for r in result.reviews] == ["revise", "approve"]
+    assert len(result.revision_conversations) == 1
+    assert "range(1000)" in result.extraction_path.read_text()
+    # The revision request carried the reviewer's feedback to the worker.
+    revision_call = client.messages.calls[4]
+    assert "Use a larger input" in str(revision_call["messages"][0])
+    notes = result.notes_path.read_text()
+    assert "Verdict: **approve**" in notes
+    assert "Revision rounds: 1" in notes
+    assert not client.messages.responses
+
+
+def test_revision_that_breaks_sanity_is_rolled_back(tmp_path: Path):
+    """A revision that fails the sanity check is discarded: the previously
+    passing harness is committed, with the unresolved review in NOTES.md."""
+    ws = _make_workspace(tmp_path, _DEFAULT_TEST)
+    cfg = _config()
+    target = str(
+        (
+            ws.repo_dir / "extractions" / "tests_test_mod__test_sum_of_squares.py"
+        ).resolve()
+    )
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(
+            content=[
+                FakeToolUse(
+                    id="w1",
+                    name="write_file",
+                    input={"path": target, "content": _GOOD_EXTRACTION.lstrip("\n")},
+                )
+            ],
+            stop_reason="tool_use",
+        ),
+        FakeMessage(content=[FakeText(text="written")], stop_reason="end_turn"),
+        *_extraction_review("revise", "Tighten verify."),
+        FakeMessage(
+            content=[
+                FakeToolUse(
+                    id="w2",
+                    name="write_file",
+                    input={"path": target, "content": _BROKEN_EXTRACTION.lstrip("\n")},
+                )
+            ],
+            stop_reason="tool_use",
+        ),
+        FakeMessage(content=[FakeText(text="revised")], stop_reason="end_turn"),
+    )
+    result = extract.extract(
+        ws=ws,
+        nodeid="tests/test_mod.py::test_sum_of_squares",
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.success
+    assert result.extraction_path.read_text() == _GOOD_EXTRACTION.lstrip("\n")
+    assert [r.verdict for r in result.reviews] == ["revise"]
+    assert "Verdict: **revise**" in result.notes_path.read_text()
+    assert not client.messages.responses
 
 
 # ---------------------------------------------------------------------------
@@ -337,8 +463,7 @@ def test_sanity_failure_does_not_commit(tmp_path: Path):
         ws=ws,
         nodeid="tests/test_mod.py::test_sum_of_squares",
         config=cfg,
-        provider=client,
-        model="claude-test",
+        models=ModelRoles.same(client, "claude-test"),
     )
     assert not result.success
     assert result.sanity_passed is False
@@ -378,8 +503,7 @@ def test_missing_extraction_reports_failure(tmp_path: Path):
         ws=ws,
         nodeid="tests/test_mod.py::test_sum_of_squares",
         config=cfg,
-        provider=client,
-        model="claude-test",
+        models=ModelRoles.same(client, "claude-test"),
     )
     assert not result.success
     assert result.extraction_path is None
@@ -412,8 +536,7 @@ def test_ineligible_test_short_circuits(tmp_path: Path):
         ws=ws,
         nodeid="tests/test_mod.py::test_param",
         config=cfg,
-        provider=client,
-        model="claude-test",
+        models=ModelRoles.same(client, "claude-test"),
     )
     assert not result.success
     assert result.failure_reason and "ineligible" in result.failure_reason
@@ -435,8 +558,7 @@ def test_missing_test_file_short_circuits(tmp_path: Path):
         ws=ws,
         nodeid="tests/does_not_exist.py::test_x",
         config=cfg,
-        provider=client,
-        model="claude-test",
+        models=ModelRoles.same(client, "claude-test"),
     )
     assert not result.success
     assert "not found" in (result.failure_reason or "")

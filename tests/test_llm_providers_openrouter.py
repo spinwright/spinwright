@@ -40,3 +40,28 @@ def test_model_id_passed_through_to_chat_completions():
             cache_static_prefix=False,
         )
     assert create.call_args.kwargs["model"] == "anthropic/claude-sonnet-4.6"
+
+
+def test_openai_compat_subclasses_send_max_tokens():
+    """Ollama and OpenRouter document ``max_tokens``; only the OpenAI API
+    itself gets ``max_completion_tokens``."""
+    from spinwright.llm.providers.ollama import OllamaProvider
+    from spinwright.llm.providers.openai import OpenAIProvider
+
+    assert OpenAIProvider.max_tokens_param == "max_completion_tokens"
+    assert OllamaProvider.max_tokens_param == "max_tokens"
+    assert OpenRouterProvider.max_tokens_param == "max_tokens"
+    with patch("spinwright.llm.providers.openai.OpenAI") as mock_sdk:
+        p = OpenRouterProvider(api_key="k")
+    create = mock_sdk.return_value.chat.completions.create
+    with patch("spinwright.llm.providers.openai._unmarshal_response"):
+        p.create_message(
+            model="m",
+            system="s",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            max_tokens=7,
+            cache_static_prefix=False,
+        )
+    assert create.call_args.kwargs["max_tokens"] == 7
+    assert "max_completion_tokens" not in create.call_args.kwargs

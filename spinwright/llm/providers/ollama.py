@@ -55,6 +55,7 @@ class OllamaProvider(OpenAIProvider):
     """Ollama via the openai-compat endpoint at ``$OLLAMA_HOST/v1``."""
 
     name = "ollama"
+    max_tokens_param = "max_tokens"  # Ollama's openai-compat field
 
     def __init__(self, api_key: str | None = None) -> None:
         key = api_key or os.environ.get("OLLAMA_API_KEY") or _SENTINEL_KEY

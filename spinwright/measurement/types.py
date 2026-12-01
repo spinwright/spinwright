@@ -10,6 +10,9 @@ class WalltimeResult:
     stddev_seconds: float
     iterations_per_repeat: int
     repeats: int
+    # Peak bytes allocated during one run(state) call (tracemalloc); None
+    # when the driver didn't report it.
+    peak_memory_bytes: int | None = None
 
 
 @dataclass(frozen=True)

@@ -48,6 +48,12 @@ class OpenAIProvider:
     base_url)."""
 
     name = "openai"
+    # Request field for the output-token cap. OpenAI deprecated ``max_tokens``
+    # and its reasoning models (gpt-5*, o-series) reject it with a 400;
+    # ``max_completion_tokens`` works for every current OpenAI chat model.
+    # OpenAI-compatible endpoints (Ollama, OpenRouter) document ``max_tokens``,
+    # so subclasses override this back.
+    max_tokens_param = "max_completion_tokens"
 
     def __init__(
         self,
@@ -75,7 +81,7 @@ class OpenAIProvider:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": oa_messages,
-            "max_tokens": max_tokens,
+            self.max_tokens_param: max_tokens,
         }
         if oa_tools:
             kwargs["tools"] = oa_tools
@@ -220,8 +226,10 @@ def _unmarshal_response(response: Any) -> ProviderResponse:
     finish_reason = getattr(choice, "finish_reason", None) or ""
     stop_reason = _STOP_REASON_MAP.get(finish_reason, finish_reason or "unknown")
     # Some servers fail to set finish_reason="tool_calls" even when emitting
-    # tool calls — if we see tool blocks, that's the real signal.
-    if any(b.get("type") == "tool_use" for b in blocks):
+    # tool calls — if we see tool blocks, that's the real signal. Except on
+    # truncation: a "length" stop can carry a half-written tool call (its
+    # arguments cut off), which must surface as max_tokens, not be executed.
+    if finish_reason != "length" and any(b.get("type") == "tool_use" for b in blocks):
         stop_reason = "tool_use"
     usage = _unmarshal_usage(getattr(response, "usage", None))
     return ProviderResponse(content=blocks, stop_reason=stop_reason, usage=usage)

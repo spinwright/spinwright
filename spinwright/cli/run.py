@@ -10,6 +10,7 @@ from spinwright import config as cfg_mod
 from spinwright import run_log
 from spinwright.cli import extract as cli_extract  # workspace auto-detect / prep
 from spinwright.cli._extraction_arg import resolve_extraction
+from spinwright.cli._models import build_roles
 from spinwright.llm import factory as factory_mod
 from spinwright.llm.providers.base import Provider
 from spinwright.optimization import loop as loop_mod
@@ -72,7 +73,11 @@ def _print_loop_summary(loop_result: loop_mod.LoopResult) -> None:
     print(f"  iterations:        {len(loop_result.iterations)}")
     print(f"  accepted patches:  {loop_result.accepted_count}")
     print(f"  explored foci:     {len(loop_result.explored)}")
-    print(f"  tokens spent:      {loop_result.spent_tokens:,}")
+    print(
+        f"  tokens spent:      {loop_result.spent_tokens:,} "
+        f"(supervisor {loop_result.supervisor_tokens:,}, "
+        f"worker {loop_result.worker_tokens:,})"
+    )
     print(f"  wall-clock:        {loop_result.elapsed_seconds:.1f}s")
     if loop_result.baseline is not None:
         b = loop_result.baseline
@@ -119,7 +124,8 @@ def _print_loop_summary(loop_result: loop_mod.LoopResult) -> None:
         reason = (
             (it.rejection_reason or "").splitlines()[0] if it.rejection_reason else ""
         )
-        print(f"  [{i + 1}] {label}  primary={delta}  reason={reason}")
+        review = f"  review={it.review.verdict}" if it.review is not None else ""
+        print(f"  [{i + 1}] {label}  primary={delta}  reason={reason}{review}")
 
 
 def _print_regression_summary(reg: regression_mod.RegressionResult) -> None:
@@ -156,20 +162,19 @@ def run(
     cfg = _load_config(args.config)
     ws = cli_extract._resolve_workspace(args.workspace)
     extraction = resolve_extraction(ws.root, args.extraction, corpus_dir=cfg.corpus.dir)
-    model_spec = args.model or cfg.models.model
-
-    try:
-        provider, model_id = provider_factory(model_spec)
-    except (factory_mod.MissingAPIKeyError, factory_mod.AmbiguousModelSpecError) as e:
-        print(f"error: {e}", file=sys.stderr)
+    models = build_roles(
+        args,
+        cfg,
+        lambda sup, wrk: factory_mod.make_roles(sup, wrk, factory=provider_factory),
+    )
+    if models is None:
         return 2
 
     loop_result = loop_mod.run_loop(
         ws=ws,
         extraction_path=extraction,
         config=cfg,
-        provider=provider,
-        model=model_id,
+        models=models,
         on_progress=_progress,
     )
     _print_loop_summary(loop_result)
@@ -245,7 +250,7 @@ def run(
             regression=reg,
             extraction=meta,
             run_id=run_id,
-            model=model_spec,  # PR notes record the full `provider/model` spec
+            models=models.specs,  # PR notes record the full specs
             repo_dir=ws.repo_dir,
             review_attempts=review_attempts,
         )
@@ -260,6 +265,7 @@ def run(
                 "extraction": str(extraction),
                 "branch": ws.branch,
                 "base_sha": ws.base_sha,
+                "models": dict(zip(("supervisor", "worker"), models.specs)),
             },
         )
         if do_publish:
@@ -285,6 +291,7 @@ def run(
             extra_metadata={
                 "workspace": str(ws.root),
                 "extraction": str(extraction),
+                "models": dict(zip(("supervisor", "worker"), models.specs)),
             },
         )
 

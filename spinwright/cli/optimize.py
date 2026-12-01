@@ -7,6 +7,7 @@ from typing import Callable
 
 from spinwright import config as cfg_mod
 from spinwright.cli._extraction_arg import resolve_extraction
+from spinwright.cli._models import build_roles
 from spinwright.llm import factory as factory_mod
 from spinwright.llm.providers.base import Provider
 from spinwright.optimization import optimize as opt_mod
@@ -64,6 +65,16 @@ def _report(result: opt_mod.OptimizationResult) -> None:
         print(
             f"  primary delta:      {result.relative_improvement:+.2%} (threshold {result.threshold:.0%})"
         )
+    if (
+        bw is not None
+        and cw is not None
+        and bw.peak_memory_bytes is not None
+        and cw.peak_memory_bytes is not None
+    ):
+        print(
+            f"  peak memory/call:   {bw.peak_memory_bytes:,} B → "
+            f"{cw.peak_memory_bytes:,} B"
+        )
     if result.commit_sha:
         print(f"  commit:    {result.commit_sha}")
     if result.reverted_paths:
@@ -71,10 +82,26 @@ def _report(result: opt_mod.OptimizationResult) -> None:
     if result.conversation:
         c = result.conversation
         print(
-            f"  tokens:    in={c.input_tokens} out={c.output_tokens} "
-            f"cache_w={c.cache_creation_input_tokens} cache_r={c.cache_read_input_tokens}"
+            f"  supervisor: turns={len(c.turns)} stop_reason={c.stop_reason} "
+            f"tokens in={c.input_tokens} out={c.output_tokens}"
         )
-        print(f"  turns:     {len(c.turns)}  stop_reason={c.stop_reason}")
+    for i, w in enumerate(result.worker_conversations, start=1):
+        print(
+            f"  worker #{i}:  turns={len(w.turns)} stop_reason={w.stop_reason} "
+            f"tokens in={w.input_tokens} out={w.output_tokens}"
+        )
+    if result.review is not None:
+        r = result.review
+        print(f"  supervisor review (advisory): {r.verdict}")
+        for label, text in (
+            ("performance", r.performance),
+            ("complexity", r.complexity),
+            ("memory", r.memory),
+            ("summary", r.summary),
+            ("error", r.error or ""),
+        ):
+            if text.strip():
+                print(f"    {label}: {' '.join(text.split())}")
     if result.diff:
         label = "applied diff" if result.accepted else "attempted diff (reverted)"
         lines = result.diff.splitlines()
@@ -91,6 +118,11 @@ def _report(result: opt_mod.OptimizationResult) -> None:
             )
 
 
+def _progress(msg: str) -> None:
+    """Stream agent progress to stderr (flushed for CI logs)."""
+    print(f"[spinwright] {msg}", file=sys.stderr, flush=True)
+
+
 def run(
     args: argparse.Namespace,
     *,
@@ -99,20 +131,20 @@ def run(
     cfg = _load_config(args.config)
     ws = _resolve_workspace(args.workspace)
     extraction = resolve_extraction(ws.root, args.extraction, corpus_dir=cfg.corpus.dir)
-    model_spec = args.model or cfg.models.model
-
-    try:
-        provider, model_id = provider_factory(model_spec)
-    except (factory_mod.MissingAPIKeyError, factory_mod.AmbiguousModelSpecError) as e:
-        print(f"error: {e}", file=sys.stderr)
+    models = build_roles(
+        args,
+        cfg,
+        lambda sup, wrk: factory_mod.make_roles(sup, wrk, factory=provider_factory),
+    )
+    if models is None:
         return 2
 
     result = opt_mod.optimize_once(
         ws=ws,
         extraction_path=extraction,
         config=cfg,
-        provider=provider,
-        model=model_id,
+        models=models,
+        on_progress=_progress,
     )
     _report(result)
     return 0 if result.accepted else 1

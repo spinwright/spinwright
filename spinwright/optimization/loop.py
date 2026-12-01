@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from spinwright.config import Config
-from spinwright.llm.providers.base import Provider
+from spinwright.llm.factory import ModelRoles
 from spinwright.llm.dispatch import ConversationResult
 from spinwright.measurement.runner import DriverError
 from spinwright.measurement.types import CallgrindResult, VerifyResult, WalltimeResult
@@ -46,6 +46,9 @@ class LoopResult:
     explored: list[str]
     stop_reason: str
     spent_tokens: int = 0
+    # Per-role split of spent_tokens (supervisor includes reviews).
+    supervisor_tokens: int = 0
+    worker_tokens: int = 0
     elapsed_seconds: float = 0.0
     failure_reason: str | None = None
 
@@ -64,8 +67,7 @@ def run_loop(
     ws: Workspace,
     extraction_path: Path,
     config: Config,
-    provider: Provider,
-    model: str,
+    models: ModelRoles,
     on_progress: Callable[[str], None] | None = None,
 ) -> LoopResult:
     """Iterate optimize_once until budgets exhaust or no more candidates.
@@ -141,6 +143,8 @@ def run_loop(
     token_budget = config.budget.tokens_per_run
     wall_clock_budget_seconds = config.budget.max_wall_clock_minutes * 60
     spent_tokens = 0
+    supervisor_tokens = 0
+    worker_tokens = 0
     stop_reason = "max_iterations"
 
     for i in range(max_iters):
@@ -205,13 +209,15 @@ def run_loop(
             ws=ws,
             extraction_path=extraction_path,
             config=config,
-            provider=provider,
-            model=model,
+            models=models,
             focus_hint=focus,
             on_progress=on_progress,
         )
         iterations.append(result)
-        spent_tokens += _conversation_tokens(result.conversation)
+        sup, wrk = attempt_tokens(result)
+        supervisor_tokens += sup
+        worker_tokens += wrk
+        spent_tokens += sup + wrk
         # Mark the focus explored whatever the outcome, so an accepted focus
         # isn't re-selected on the next iteration.
         explored.append(focus.explored_key)
@@ -255,6 +261,8 @@ def run_loop(
         explored=explored,
         stop_reason=stop_reason,
         spent_tokens=spent_tokens,
+        supervisor_tokens=supervisor_tokens,
+        worker_tokens=worker_tokens,
         elapsed_seconds=time.monotonic() - start_monotonic,
     )
 
@@ -320,6 +328,16 @@ def _select_focus(
             explored_key=key,
         )
     return None
+
+
+def attempt_tokens(result: OptimizationResult) -> tuple[int, int]:
+    """(supervisor, worker) billable tokens for one attempt: the supervisor's
+    conversation plus its patch review, and every worker delegation."""
+    sup = _conversation_tokens(result.conversation)
+    if result.review is not None:
+        sup += _conversation_tokens(result.review.conversation)
+    wrk = sum(_conversation_tokens(c) for c in result.worker_conversations)
+    return sup, wrk
 
 
 def _conversation_tokens(conv: ConversationResult | None) -> int:

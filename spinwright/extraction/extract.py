@@ -4,12 +4,14 @@ import datetime as dt
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import spinwright
 from spinwright.config import Config
 from spinwright.extraction import eligibility
 from spinwright.llm.dispatch import ConversationResult, run_conversation
-from spinwright.llm.providers.base import Provider
+from spinwright.llm.factory import ModelRoles
+from spinwright.optimization import review as review_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
 from spinwright.repo.workspace import Workspace
@@ -30,9 +32,13 @@ class ExtractionResult:
     commit_sha: str | None
     sanity_passed: bool
     sanity_error: str | None
-    conversation: ConversationResult | None
+    conversation: ConversationResult | None  # the worker's writing conversation
     failure_reason: str | None = None
     eligibility_reasons: list[eligibility.Reason] = field(default_factory=list)
+    # Supervisor reviews in order (the last is final) and the worker's
+    # revision conversations between them.
+    reviews: list[review_mod.ExtractionReview] = field(default_factory=list)
+    revision_conversations: list[ConversationResult] = field(default_factory=list)
 
 
 def extract(
@@ -40,19 +46,24 @@ def extract(
     ws: Workspace,
     nodeid: str,
     config: Config,
-    provider: Provider,
-    model: str,
+    models: ModelRoles,
+    on_progress: Callable[[str], None] | None = None,
 ) -> ExtractionResult:
-    """Drive the LLM-led extraction conversation for a single test.
+    """Extract a single test into a measurement harness.
+
+    The worker model writes the harness; the orchestrator sanity-checks it
+    (setup → run → verify); the supervisor reviews it for fidelity to the
+    original test. On "revise", the worker gets up to
+    ``budget.max_extraction_revisions`` revision rounds. The review is
+    advisory: a harness that passes the sanity check is committed either way,
+    with the final verdict recorded in NOTES.md.
 
     The caller is responsible for confirming eligibility ahead of time; we
     re-check here as a safety net so a buggy caller doesn't write garbage
-    extractions. The conversation budget comes from ``config.budget``.
-
-    On success: extraction file written + sanity-checked, NOTES.md written,
-    both committed on the working branch. On failure (sanity check fails or
-    the conversation never produces the file), nothing is committed.
+    extractions. On failure (sanity check fails or the conversation never
+    produces the file), nothing is committed.
     """
+    emit = on_progress or (lambda _msg: None)
     test_path = (ws.repo_dir / nodeid.split("::")[0]).resolve()
     if not test_path.exists():
         return _failure(nodeid, f"test source file not found: {test_path}")
@@ -92,13 +103,16 @@ def extract(
     user_message = _build_user_message(
         nodeid=nodeid, test_meta=test_meta, target_path=target_path
     )
+    max_turns = config.budget.max_extraction_turns
+    emit(f"worker {models.worker.spec} writing the harness…")
     conversation = run_conversation(
-        provider,
-        model=model,
+        models.worker.provider,
+        model=models.worker.model_id,
         system=system_prompt,
         initial_user_message=user_message,
         tools=tools,
-        max_turns=config.budget.max_extraction_turns,
+        max_turns=max_turns,
+        on_progress=lambda msg: emit(f"  worker: {msg}"),
     )
 
     if not target_path.exists():
@@ -131,7 +145,66 @@ def extract(
             failure_reason="extraction file did not pass setup/run/verify sanity check",
         )
 
-    _write_notes(notes_path=notes_path, ws=ws, nodeid=nodeid, test_meta=test_meta)
+    # Supervisor review (advisory): on "revise", the worker gets up to
+    # max_extraction_revisions rounds with the feedback. A revision that
+    # breaks the sanity check is rolled back to the last passing harness.
+    venv_python = venv_mod.python_executable(ws)
+
+    def _review() -> review_mod.ExtractionReview:
+        emit(f"supervisor {models.supervisor.spec} reviewing the harness…")
+        rv = review_mod.review_extraction(
+            models=models,
+            nodeid=nodeid,
+            test_source=test_meta["source"],
+            harness_source=target_path.read_text(),
+            venv_python=venv_python,
+            max_turns=max_turns,
+            on_progress=lambda msg: emit(f"  reviewer: {msg}"),
+        )
+        emit(f"harness review verdict: {rv.verdict}")
+        return rv
+
+    reviews = [_review()]
+    revision_conversations: list[ConversationResult] = []
+    while (
+        reviews[-1].verdict == "revise"
+        and len(revision_conversations) < config.budget.max_extraction_revisions
+    ):
+        passing_text = target_path.read_text()
+        emit("worker revising the harness per review feedback…")
+        revision_conversations.append(
+            run_conversation(
+                models.worker.provider,
+                model=models.worker.model_id,
+                system=system_prompt,
+                initial_user_message=_build_revision_message(
+                    target_path=target_path, feedback=reviews[-1].feedback
+                ),
+                tools=tools,
+                max_turns=max_turns,
+                on_progress=lambda msg: emit(f"  worker: {msg}"),
+            )
+        )
+        ok, err = (
+            _sanity_check(ws, target_path)
+            if target_path.exists()
+            else (False, "harness file deleted")
+        )
+        if not ok:
+            emit(f"revision broke the sanity check; keeping the prior harness ({err})")
+            target_path.write_text(passing_text)
+            break
+        reviews.append(_review())
+
+    _write_notes(
+        notes_path=notes_path,
+        ws=ws,
+        nodeid=nodeid,
+        test_meta=test_meta,
+        review=reviews[-1],
+        revisions=len(revision_conversations),
+        models=models,
+    )
     paths_to_commit = [target_path, notes_path]
     init_py = target_path.parent / "__init__.py"
     if init_py.exists():
@@ -151,6 +224,8 @@ def extract(
         sanity_passed=True,
         sanity_error=None,
         conversation=conversation,
+        reviews=reviews,
+        revision_conversations=revision_conversations,
     )
 
 
@@ -233,7 +308,14 @@ def _sanity_check(ws: Workspace, extraction_path: Path) -> tuple[bool, str | Non
 
 
 def _write_notes(
-    *, notes_path: Path, ws: Workspace, nodeid: str, test_meta: dict
+    *,
+    notes_path: Path,
+    ws: Workspace,
+    nodeid: str,
+    test_meta: dict,
+    review: review_mod.ExtractionReview | None = None,
+    revisions: int = 0,
+    models: ModelRoles | None = None,
 ) -> None:
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     # Convert the source path to repo-relative so absolute paths (which include
@@ -253,7 +335,34 @@ def _write_notes(
         f"- Source commit SHA: `{ws.base_sha}`\n"
         f"- Extraction date (UTC): {now}\n"
         f"- Spinwright version: {spinwright.__version__}\n"
+        + (
+            f"- Written by (worker): `{models.worker.spec}`\n"
+            f"- Reviewed by (supervisor): `{models.supervisor.spec}`\n"
+            if models is not None
+            else ""
+        )
+        + (_review_notes(review, revisions) if review is not None else "")
     )
+
+
+def _review_notes(review: review_mod.ExtractionReview, revisions: int) -> str:
+    lines = [
+        "",
+        "## Supervisor review",
+        "",
+        f"- Verdict: **{review.verdict}**"
+        + (
+            " (advisory; committed after the revision limit)"
+            if review.verdict == "revise"
+            else ""
+        ),
+        f"- Revision rounds: {revisions}",
+    ]
+    if review.error:
+        lines.append(f"- Review error: {review.error}")
+    if review.feedback.strip():
+        lines += ["", review.feedback.strip()]
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -346,3 +455,19 @@ def _build_user_message(*, nodeid: str, test_meta: dict, target_path: Path) -> s
         ]
     )
     return "\n".join(lines)
+
+
+def _build_revision_message(*, target_path: Path, feedback: str) -> str:
+    return "\n".join(
+        [
+            f"You previously wrote the measurement harness at `{target_path}`.",
+            "A senior reviewer asked for these changes:",
+            "",
+            feedback.strip() or "(no specific feedback given)",
+            "",
+            "Revise the harness in place (edit_file or write_file at the same "
+            "path), keeping the setup/run/verify contract and rules. Re-run "
+            "the sanity check with run_python, then end the turn with a "
+            "one-sentence confirmation.",
+        ]
+    )

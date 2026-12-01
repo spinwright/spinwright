@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from spinwright.llm.providers.base import Provider
@@ -44,7 +44,7 @@ _KNOWN_PROVIDERS = {"anthropic", "openai", "ollama", "openrouter"}
 _HEURISTICS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^claude[-_]"), "anthropic"),
     (re.compile(r"^gpt[-_]"), "openai"),
-    (re.compile(r"^o[1-9]([-_]|$)"), "openai"),  # o1-mini, o3, o4-mini, …
+    (re.compile(r"^o[1-9]([-_]|$)"), "openai"),  # o-series: o1, o3, …
 ]
 
 
@@ -75,6 +75,61 @@ def parse_spec(spec: str) -> ResolvedSpec:
     raise AmbiguousModelSpecError(
         f"model spec {spec!r} is ambiguous; prefix with `provider/` "
         f"(one of: {', '.join(sorted(_KNOWN_PROVIDERS))})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Model roles
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModelRole:
+    """One resolved role: the user-facing spec, a provider instance, and the
+    model id passed to that provider."""
+
+    spec: str
+    provider: "Provider"
+    model_id: str
+
+
+@dataclass(frozen=True)
+class ModelRoles:
+    """The supervisor (analysis, delegation, review) and worker (code writing,
+    tool calls) models. They may use different providers."""
+
+    supervisor: ModelRole
+    worker: ModelRole
+
+    @classmethod
+    def same(cls, provider: "Provider", model_id: str, spec: str = "") -> "ModelRoles":
+        """Both roles on one provider/model (tests, or a single-model setup)."""
+        role = ModelRole(spec=spec or model_id, provider=provider, model_id=model_id)
+        return cls(supervisor=role, worker=role)
+
+    @property
+    def specs(self) -> tuple[str, str]:
+        return (self.supervisor.spec, self.worker.spec)
+
+
+def make_roles(
+    supervisor_spec: str,
+    worker_spec: str,
+    *,
+    factory: Callable[[str], tuple["Provider", str]] | None = None,
+) -> ModelRoles:
+    """Build both roles, failing eagerly (``MissingAPIKeyError`` /
+    ``AmbiguousModelSpecError``) if either can't be constructed. ``factory``
+    defaults to ``make_provider``; tests inject their own."""
+    factory = factory or make_provider
+    sup_provider, sup_id = factory(supervisor_spec)
+    if worker_spec == supervisor_spec:
+        wrk_provider, wrk_id = sup_provider, sup_id
+    else:
+        wrk_provider, wrk_id = factory(worker_spec)
+    return ModelRoles(
+        supervisor=ModelRole(supervisor_spec, sup_provider, sup_id),
+        worker=ModelRole(worker_spec, wrk_provider, wrk_id),
     )
 
 

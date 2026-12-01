@@ -314,6 +314,29 @@ def test_unmarshal_invalid_json_arguments_recovers():
     assert pr.content[0]["input"]["_raw_arguments"] == "{not json"
 
 
+def test_unmarshal_truncated_tool_call_reports_max_tokens():
+    """A reply cut off at the token cap (finish_reason="length") can carry a
+    half-written tool call. It must surface as max_tokens so the dispatch
+    loop stops, rather than as tool_use with garbage arguments."""
+    response = FakeOpenAIResponse(
+        choices=[
+            FakeChoice(
+                message=FakeOpenAIMessage(
+                    content=None,
+                    tool_calls=[
+                        FakeToolCall(
+                            id="tu_1",
+                            function=FakeFunctionCall(name="t", arguments='{"'),
+                        )
+                    ],
+                ),
+                finish_reason="length",
+            )
+        ],
+    )
+    assert _unmarshal_response(response).stop_reason == "max_tokens"
+
+
 def test_unmarshal_usage_handles_missing():
     response = FakeOpenAIResponse(
         choices=[
@@ -388,7 +411,10 @@ def test_create_message_round_trip(monkeypatch):
     )
     kwargs = fake_sdk.chat.completions.last_kwargs
     assert kwargs["model"] == "gpt-4o"
-    assert kwargs["max_tokens"] == 512
+    # OpenAI reasoning models reject ``max_tokens``; the current field works
+    # for all OpenAI chat models.
+    assert kwargs["max_completion_tokens"] == 512
+    assert "max_tokens" not in kwargs
     assert kwargs["messages"][0] == {"role": "system", "content": "sys text"}
     assert kwargs["messages"][1]["role"] == "user"
     assert kwargs["tools"][0]["type"] == "function"

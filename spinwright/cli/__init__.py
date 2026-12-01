@@ -3,17 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-_MODEL_HELP = (
-    "Model spec for the LLM agent, overriding [models].model in config "
-    "(default: claude-opus-4-7). Either explicit `provider/model_id` — "
-    "`anthropic/claude-opus-4-7`, `openai/gpt-4o`, `ollama/glm-5.2`, "
-    "`openrouter/anthropic/claude-sonnet-4.6` (OpenRouter ids pass through "
-    "after the first `/`) — or a bare name auto-routed by heuristics "
-    "(`claude-*` → anthropic, `gpt-*` / `o[1-9]-*` → openai). The matching "
-    "API key must be set: ANTHROPIC_API_KEY, OPENAI_API_KEY, "
-    "OPENROUTER_API_KEY, or OLLAMA_API_KEY for hosted Ollama Cloud (OLLAMA_HOST overrides the cloud default to point at a "
-    "self-hosted endpoint, which doesn't need a key)."
-)
+from spinwright.cli._models import add_model_args
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -122,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pytest nodeid to extract (use `spinwright candidates` to find one).",
     )
     p_extract.add_argument("--config", default=None, help="Path to spinwright.toml.")
-    p_extract.add_argument("--model", default=None, help=_MODEL_HELP)
+    add_model_args(p_extract)
 
     p_measure = sub.add_parser("measure", help="Measure an extracted harness.")
     p_measure.add_argument(
@@ -205,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="./spinwright-runs",
         help="Directory for per-run artifact subdirectories.",
     )
-    p_run.add_argument("--model", default=None, help=_MODEL_HELP)
+    add_model_args(p_run)
 
     p_optimize = sub.add_parser(
         "optimize",
@@ -228,14 +218,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extraction name; see `spinwright measure --help` for accepted forms.",
     )
     p_optimize.add_argument("--config", default=None, help="Path to spinwright.toml.")
-    p_optimize.add_argument("--model", default=None, help=_MODEL_HELP)
+    add_model_args(p_optimize)
 
     return parser
+
+
+def _load_env_file() -> None:
+    """Load ``./.env`` without overriding variables already set (see
+    ``spinwright.envfile``). Reports key names only, never values."""
+    from spinwright.envfile import load_dotenv
+
+    try:
+        result = load_dotenv()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"[spinwright] warning: could not read .env: {e}", file=sys.stderr)
+        return
+    if result is None:
+        return
+    if result.loaded:
+        print(
+            f"[spinwright] loaded {', '.join(result.loaded)} from {result.path}",
+            file=sys.stderr,
+        )
+    if result.bad_lines:
+        lines = ", ".join(str(n) for n in result.bad_lines)
+        print(
+            f"[spinwright] warning: skipped unparseable line(s) {lines} in "
+            f"{result.path}",
+            file=sys.stderr,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _load_env_file()
 
     if args.command == "prep":
         from spinwright.cli import prep

@@ -34,3 +34,10 @@ include = ["spinwright*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Slow tests drive the real measurement/profiling pipeline on a toy repo with
+# a scripted fake LLM (no network, no API keys). Excluded by default; run them
+# with `pytest -m slow`, or everything with `pytest -m ""`.
+markers = [
+    "slow: end-to-end measurement with a fake LLM; excluded by default (pytest -m slow)",
+]
+addopts = "-m 'not slow'"

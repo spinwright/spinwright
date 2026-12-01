@@ -6,12 +6,13 @@ from typing import Callable
 
 from spinwright import platform as platform_mod
 from spinwright.config import Config
-from spinwright.llm.providers.base import Provider
 from spinwright.llm.dispatch import ConversationResult, ToolDefinition, run_conversation
+from spinwright.llm.factory import ModelRoles
 from spinwright.measurement import callgrind as callgrind_mod
 from spinwright.measurement import walltime
 from spinwright.measurement.runner import DriverError
 from spinwright.measurement.types import CallgrindResult, VerifyResult, WalltimeResult
+from spinwright.optimization import review as review_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
 from spinwright.repo.workspace import Workspace
@@ -57,9 +58,14 @@ class OptimizationResult:
     diff: str
     commit_sha: str | None
     rejection_reason: str | None
-    conversation: ConversationResult | None
+    conversation: ConversationResult | None  # the supervisor's conversation
     extraction_path: Path
     reverted_paths: list[str] = field(default_factory=list)
+    # One conversation per delegate_to_worker call, in order.
+    worker_conversations: list[ConversationResult] = field(default_factory=list)
+    # Advisory supervisor review; set whenever a candidate was measured and
+    # verify() passed (accepted or below threshold).
+    review: review_mod.PatchReview | None = None
 
 
 def optimize_once(
@@ -67,20 +73,21 @@ def optimize_once(
     ws: Workspace,
     extraction_path: Path,
     config: Config,
-    provider: Provider,
-    model: str,
+    models: ModelRoles,
     focus_hint: FocusHint | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> OptimizationResult:
-    """Run one round of the optimization agent against ``extraction_path``.
+    """Run one optimization attempt against ``extraction_path``.
 
     Workflow:
       1. Measure baseline wallclock + verify.
-      2. Drive the LLM optimization conversation (profile, propose, edit, sanity).
+      2. Drive the supervisor conversation: it analyzes (profile, read source)
+         and delegates implementation to the worker via ``delegate_to_worker``
+         (each call is a worker conversation that edits and sanity-checks).
       3. Measure candidate wallclock + verify.
-      4. If verify passes AND median-walltime improvement >= threshold: commit
-         the LLM's edits on the working branch.
-      5. Otherwise: revert all tracked changes and report.
+      4. If verify passes, the supervisor reviews the patch (advisory).
+      5. If verify passes AND the primary metric improved >= threshold: commit
+         the edits on the working branch. Otherwise revert and report.
 
     The baseline measurement is always taken before the LLM is invoked so
     the LLM's view of "what counts as improvement" matches the orchestrator's.
@@ -119,21 +126,65 @@ def optimize_once(
             extraction_path=extraction_path,
         )
 
-    tools = registry.build_optimization_tools(
+    primary_metric = (
+        "callgrind_instructions" if baseline_cg is not None else "walltime_median"
+    )
+    max_turns = config.budget.max_extraction_turns
+    # Snapshot untracked files so new modules the agents create can be told
+    # apart from pre-existing ones and included in (or reverted from) the patch.
+    new_files = _NewFileTracker(ws.repo_dir)
+    worker_kwargs = dict(
         workspace_root=ws.root,
         repo_dir=ws.repo_dir,
         venv_python=venv_python,
         extraction_path=extraction_path,
         profile_default_iterations=config.measurement.walltime_repeats * 200,
+        diff_fn=new_files.diff,
     )
-    primary_metric = (
-        "callgrind_instructions" if baseline_cg is not None else "walltime_median"
+    worker_tools = registry.build_worker_tools(**worker_kwargs)
+    worker_conversations: list[ConversationResult] = []
+    max_delegations = config.budget.max_worker_delegations
+
+    def _delegate(args: dict) -> dict:
+        """``delegate_to_worker`` handler: run one worker conversation."""
+        n = len(worker_conversations)
+        if n >= max_delegations:
+            return {
+                "error": f"delegation limit reached ({max_delegations}); "
+                "inspect the diff and end your turn."
+            }
+        emit(f"supervisor → worker (delegation {n + 1}/{max_delegations})")
+        conv = run_conversation(
+            models.worker.provider,
+            model=models.worker.model_id,
+            system=_build_worker_system_prompt(tools=worker_tools),
+            initial_user_message=_build_worker_message(
+                extraction_path=extraction_path,
+                focus_hint=focus_hint,
+                task=args["task"],
+            ),
+            tools=worker_tools,
+            max_turns=max_turns,
+            on_progress=lambda msg: emit(f"  worker: {msg}"),
+        )
+        worker_conversations.append(conv)
+        return {
+            "worker_summary": conv.final_text,
+            "stop_reason": conv.stop_reason,
+            "turns": len(conv.turns),
+            "diff": _truncate(new_files.diff(), _MAX_DELEGATION_DIFF_CHARS),
+            "delegations_remaining": max_delegations - len(worker_conversations),
+        }
+
+    supervisor_tools = registry.build_supervisor_tools(
+        delegate=_delegate, **worker_kwargs
     )
     system_prompt = _build_system_prompt(
         threshold=threshold,
         primary_metric=primary_metric,
         focus_hint=focus_hint,
-        tools=tools,
+        tools=supervisor_tools,
+        max_delegations=max_delegations,
     )
     user_message = _build_user_message(
         extraction_path=extraction_path,
@@ -143,29 +194,50 @@ def optimize_once(
         focus_hint=focus_hint,
     )
     emit(
-        f"running optimization agent on {provider.name}/{model} "
-        f"(up to {config.budget.max_extraction_turns} turns)…"
+        f"running supervisor {models.supervisor.spec} with worker "
+        f"{models.worker.spec} (up to {max_turns} turns each, "
+        f"{max_delegations} delegations)…"
     )
-    # Snapshot untracked files so new modules the agent creates can be told
-    # apart from pre-existing ones and included in (or reverted from) the patch.
-    untracked_before = git.git_untracked(ws.repo_dir)
     conversation = run_conversation(
-        provider,
-        model=model,
+        models.supervisor.provider,
+        model=models.supervisor.model_id,
         system=system_prompt,
         initial_user_message=user_message,
-        tools=tools,
-        max_turns=config.budget.max_extraction_turns,  # reuse extraction turn cap for now
-        on_progress=on_progress,
+        tools=supervisor_tools,
+        max_turns=max_turns,
+        on_progress=lambda msg: emit(f"supervisor: {msg}"),
     )
     emit(
-        f"agent finished: {conversation.stop_reason} "
+        f"supervisor finished: {conversation.stop_reason} "
         f"after {len(conversation.turns)} turns, "
-        f"{conversation.output_tokens} output tokens"
+        f"{len(worker_conversations)} delegation(s)"
     )
 
-    new_paths = sorted(git.git_untracked(ws.repo_dir) - untracked_before)
-    diff = git.git_diff(ws.repo_dir, new_paths)
+    diff = new_files.diff()
+    new_paths = new_files.all_seen()
+
+    def _review(*, accepted: bool) -> review_mod.PatchReview:
+        emit("supervisor reviewing the patch (advisory)…")
+        rv = review_mod.review_patch(
+            models=models,
+            diff=diff,
+            baseline_wt=baseline_wt,
+            candidate_wt=candidate_wt,
+            baseline_cg=baseline_cg,
+            candidate_cg=candidate_cg,
+            gate_metric=primary_metric,
+            threshold=threshold,
+            accepted=accepted,
+            focus_label=(focus_hint.qualname or focus_hint.funcname)
+            if focus_hint
+            else None,
+            agent_summary=conversation.final_text,
+            venv_python=venv_python,
+            max_turns=max_turns,
+            on_progress=lambda msg: emit(f"reviewer: {msg}"),
+        )
+        emit(f"review verdict: {rv.verdict}")
+        return rv
 
     if not diff.strip():
         return OptimizationResult(
@@ -185,6 +257,7 @@ def optimize_once(
             commit_sha=None,
             rejection_reason=f"conversation ended ({conversation.stop_reason}) without applying any edits",
             conversation=conversation,
+            worker_conversations=worker_conversations,
             extraction_path=extraction_path,
         )
 
@@ -223,6 +296,7 @@ def optimize_once(
             commit_sha=None,
             rejection_reason="candidate measurement crashed — likely broken edit",
             conversation=conversation,
+            worker_conversations=worker_conversations,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
         )
@@ -250,11 +324,14 @@ def optimize_once(
             commit_sha=None,
             rejection_reason="candidate verify() failed",
             conversation=conversation,
+            worker_conversations=worker_conversations,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
         )
 
     if rel_primary is None or rel_primary < threshold:
+        # Review before reverting so read_source sees the patched code.
+        patch_review = _review(accepted=False)
         revert = git.git_revert_all(ws.repo_dir, new_paths)
         reason = (
             f"{_metric_label(gate_metric)} improvement {rel_primary:.2%} is below threshold {threshold:.0%}"
@@ -278,11 +355,14 @@ def optimize_once(
             commit_sha=None,
             rejection_reason=reason,
             conversation=conversation,
+            worker_conversations=worker_conversations,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
+            review=patch_review,
         )
 
-    # Accept: figure out which files changed, commit.
+    # Accept: review (advisory), then commit the changed files.
+    patch_review = _review(accepted=True)
     changed_paths = _diff_paths(ws.repo_dir, diff)
     commit_msg = (
         f"spinwright: optimize {extraction_path.name} "
@@ -306,7 +386,9 @@ def optimize_once(
         commit_sha=sha,
         rejection_reason=None,
         conversation=conversation,
+        worker_conversations=worker_conversations,
         extraction_path=extraction_path,
+        review=patch_review,
     )
 
 
@@ -396,43 +478,127 @@ def _diff_paths(repo_dir: Path, diff: str) -> list[Path]:
     return paths
 
 
+# Cap on the diff returned to the supervisor after each delegation.
+_MAX_DELEGATION_DIFF_CHARS = 20_000
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... (truncated; {len(text):,} chars total)"
+
+
+class _NewFileTracker:
+    """Tracks source files created during one attempt.
+
+    ``git_diff`` marks new files intent-to-add, after which git no longer
+    lists them as untracked; so every new path ever seen is remembered.
+    ``diff()`` covers the ones still on disk (dropping index entries for any
+    the agents deleted again); ``all_seen()`` is what a revert must remove.
+    """
+
+    def __init__(self, repo_dir: Path) -> None:
+        self._repo_dir = repo_dir
+        self._before = git.git_untracked(repo_dir)
+        self._seen: set[str] = set()
+
+    def _refresh(self) -> list[str]:
+        self._seen |= git.git_untracked(self._repo_dir) - self._before
+        gone = [p for p in self._seen if not (self._repo_dir / p).exists()]
+        if gone:
+            git.git_forget_new(self._repo_dir, gone)
+        return sorted(p for p in self._seen if (self._repo_dir / p).exists())
+
+    def diff(self) -> str:
+        return git.git_diff(self._repo_dir, self._refresh())
+
+    def all_seen(self) -> list[str]:
+        self._refresh()
+        return sorted(self._seen)
+
+
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
 
 
 _SYSTEM_PROMPT_TEMPLATE = """\
-You are Spinwright's optimization agent. You have ONE shot at proposing a
-patch that makes the extraction's `run()` faster, with the verify() check
-still passing. While the code in `run()` is used for measurement, consider
+You are Spinwright's optimization supervisor. You have ONE attempt at a patch
+that makes the extraction's `run()` faster, with the verify() check still
+passing. While the code in `run()` is used for measurement, consider
 performance enhancements in the broader context of different scales of inputs
 and how the routine is used, i.e., do not narrowly enhance just for the specific
 configuration of `run()`.
 
-The orchestrator measures `run(state)` before and after your changes. The
-primary metric on this run is {primary_metric_label}; to be accepted, your
+The orchestrator measures `run(state)` before and after the patch. The
+primary metric on this run is {primary_metric_label}; to be accepted, the
 patch must reduce it by at least {threshold:.0%} without breaking verify().
-({callgrind_note})
+({callgrind_note}) A senior reviewer will also judge the patch's trade-offs
+(gain vs. added complexity and memory), so prefer clear, maintainable changes.
+
+You analyze; a worker model implements. You cannot edit files or run code
+yourself. Use `delegate_to_worker` (at most {max_delegations} times) with
+precise, self-contained instructions: which file and function, exactly what
+to change, and how to sanity-check it. Each call returns the worker's summary
+and the resulting diff; inspect it, and delegate fixes (or a full revert) if
+needed.
 
 Tools available (each tool's full JSON Schema is sent alongside this prompt):
 {tools_section}
 
-Rules:
+Rules for the patch:
 - Pure-Python edits only. No new C extensions, no Cython, no Rust. Swapping
   a pure-Python implementation for an already-available stdlib or NumPy
   equivalent IS allowed.
 - Do not modify the test's public API or the extraction's `setup` / `run` /
   `verify` signatures.
-- Do not weaken or change `verify()`. If your edit makes verify fail, you
+- Do not weaken or change `verify()`. If the edit makes verify fail, you
   need a different edit, not a different verify.
-- Sanity-check with run_python before ending the turn. If sanity fails,
-  either fix it or revert before ending the turn.
-- One round: end the turn after you're confident in your change OR after
-  you've decided no improvement is available (in which case explicitly say
-  so and call git_revert_all to leave the tree clean).
+- One round: end the turn once the worker's diff is the patch you want, OR
+  after deciding no improvement is available (then say so explicitly, and
+  have the worker revert all changes first if it made any).
 
-End the turn with a brief one-sentence summary of what you changed and why.
+End the turn with a brief one-sentence summary of the change and why.
 """
+
+
+_WORKER_SYSTEM_PROMPT_TEMPLATE = """\
+You are Spinwright's optimization worker. A supervisor has analyzed a
+performance problem and gives you a concrete task. Carry it out precisely,
+then end your turn with a short summary of exactly what you changed (files,
+functions) and the result of your sanity check. If the task can't be done as
+specified, say why instead of improvising a different change.
+
+Tools available (each tool's full JSON Schema is sent alongside this prompt):
+{tools_section}
+
+Rules:
+- Pure-Python edits only. No new C extensions, no Cython, no Rust.
+- Do not modify the extraction harness or the test's public API.
+- Do not weaken or change `verify()`.
+- Sanity-check with run_python before ending the turn: import the extraction
+  via importlib.util and call setup(), run(state), verify(state). If it
+  fails, fix it or revert your change before ending the turn.
+"""
+
+
+def _build_worker_system_prompt(*, tools: list[ToolDefinition]) -> str:
+    return _WORKER_SYSTEM_PROMPT_TEMPLATE.format(
+        tools_section=_format_tools_section(tools)
+    )
+
+
+def _build_worker_message(
+    *, extraction_path: Path, focus_hint: FocusHint | None, task: str
+) -> str:
+    lines = [f"Extraction harness (measured by the orchestrator): `{extraction_path}`"]
+    if focus_hint is not None:
+        label = focus_hint.qualname or focus_hint.funcname
+        lines.append(
+            f"Profiled focus: `{label}` ({focus_hint.filename}:{focus_hint.lineno})"
+        )
+    lines += ["", "Task from the supervisor:", task]
+    return "\n".join(lines)
 
 
 def _build_system_prompt(
@@ -441,6 +607,7 @@ def _build_system_prompt(
     primary_metric: str,
     focus_hint: FocusHint | None,
     tools: list[ToolDefinition],
+    max_delegations: int = 4,
 ) -> str:
     label = _metric_label(primary_metric)
     note = (
@@ -455,11 +622,12 @@ def _build_system_prompt(
         primary_metric_label=label,
         callgrind_note=note,
         tools_section=_format_tools_section(tools),
+        max_delegations=max_delegations,
     )
     if focus_hint is not None:
         base += (
             "\n\nThe orchestrator picked a starting focus for you based on "
-            "the current profile (see the user message). Spend your edit budget "
+            "the current profile (see the user message). Spend the attempt "
             "on that function or its in-package callees. If you can see a clearly "
             "better hotspot elsewhere, you may switch — but say why in your "
             "final summary."
@@ -523,7 +691,8 @@ def _build_user_message(
             "",
             "Start by reading the focus function (use `read_source` with its "
             "qualname, or `profile_cprofile` if you want to see the full ranking). "
-            "Propose ONE edit, sanity-check it with run_python, and end the turn.",
+            "Decide on ONE optimization, delegate its implementation to the "
+            "worker, check the returned diff, and end the turn.",
         ]
     )
     return "\n".join(lines)

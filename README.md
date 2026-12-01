@@ -2,8 +2,13 @@
 
 LLM-driven Python performance-optimization agent. Given a Python repo with a
 test suite, spinwright picks a slow test, extracts it into a measurement
-harness, drives an LLM agent that profiles + edits + measures, and opens a PR
+harness, drives LLM agents that profile + edit + measure, and opens a PR
 with the surviving optimizations.
+
+Two models share the work: a **supervisor** (a strong model, default
+`anthropic/claude-opus-5-5`) analyzes, directs, and reviews; a **worker** (a
+cheap model, default `anthropic/claude-haiku-5-5`) writes code and runs tools.
+They can come from different providers.
 
 ## Install
 
@@ -30,6 +35,19 @@ export OPENROUTER_API_KEY=sk-or-v1-... # for openrouter/<org>/<model>
 export OLLAMA_API_KEY=...             # for ollama/* against Ollama Cloud
 ```
 
+Or put them in a `.env` file in the directory you run `spinwright` from.
+Spinwright loads `./.env` at startup and never overrides variables already
+set in the environment. It supports `KEY=value`, an optional `export` prefix,
+`#` comments, and single- or double-quoted values; it does not support
+`${VAR}` interpolation or multi-line values. Keep `.env` out of version
+control.
+
+```sh
+# .env
+ANTHROPIC_API_KEY=sk-ant-...
+OPENROUTER_API_KEY=sk-or-v1-...
+```
+
 ## How it fits together
 
 Spinwright is six small commands that pipeline into each other. Each owns one
@@ -50,9 +68,9 @@ prep ──► candidates ──► extract ──► measure
 |---|---|---|
 | `prep` | Clone target repo, build a venv, install it | no |
 | `candidates` | Run `pytest --durations=0`, AST-filter for eligible slow tests | no |
-| `extract` | LLM rewrites one test as `setup()/run(state)/verify(state)` | yes |
-| `measure` | Wall-clock (timeit autorange) + Callgrind on Linux | no |
-| `optimize` | One round: profile → propose a patch → measure → accept-or-revert | yes |
+| `extract` | Worker rewrites one test as `setup()/run(state)/verify(state)`; supervisor reviews it | yes |
+| `measure` | Wall-clock (timeit autorange), peak memory, + Callgrind on Linux | no |
+| `optimize` | One round: supervisor analyzes → worker patches → measure → accept-or-revert → supervisor reviews | yes |
 | `run` | Iterate `optimize` up to the budget, regression-check, write PR.md | yes |
 
 ## CLI
@@ -97,7 +115,7 @@ gives you the slowest eligible nodeid in one line.
 
 ### `extract` — LLM-driven test extraction
 
-The LLM rewrites the test into the measurement harness contract:
+The worker model rewrites the test into the measurement harness contract:
 `setup() -> dict` builds the inputs, `run(state) -> None` is the hot path
 (no assertions, no side-effects-on-state), `verify(state) -> None` checks
 the result. Writes to `<repo>/<corpus_dir>/<sanitized_id>.py` (default
@@ -115,8 +133,16 @@ Harness names avoid pytest's default `test_*.py` / `*_test.py` patterns
 (a root-level `test_foo.py::test_bar` becomes `sw_test_foo__test_bar`), so the
 target's own test run won't collect them.
 
-The extraction conversation is capped at `budget.max_extraction_turns`
-(default 100); the same cap applies to each optimization conversation.
+After the sanity check, the supervisor reviews the harness for fidelity to
+the original test (same code paths, original assertions kept, deterministic
+setup, sensible scale-up). If it asks for changes, the worker revises, up to
+`budget.max_extraction_revisions` rounds (default 1); a revision that breaks
+the sanity check is rolled back. The review is advisory: a harness that passes
+the sanity check is committed either way, with the final verdict and feedback
+in `NOTES.md`.
+
+Every conversation (any role) is capped at `budget.max_extraction_turns`
+(default 100).
 
 ### `measure` — benchmark an extracted harness
 
@@ -129,24 +155,33 @@ spinwright measure <workspace> --extraction <stem> --json
 `<stem>` is the sanitized test id (the bare filename without `.py`); pasting
 the longer form `spinwright/<stem>.py` also works. Each repeat times
 `run(state)` over a `timeit` autorange batch. Reports best/median/stddev
-wallclock and (on Linux with valgrind) Callgrind instructions per call. Hints
+wallclock, peak memory allocated during one `run(state)` call (via
+`tracemalloc`), and (on Linux with valgrind) Callgrind instructions per call. Hints
 the next step on success.
 
 ### `optimize` — one round of LLM optimization
 
-Measures baseline → drives the LLM through one optimization conversation
-(profile via cProfile, read source, propose ONE edit; it may modify existing
-files or add new modules) →
-remeasures → accepts if the configured `improvement_threshold` (default 20%)
-is met and `verify()` still passes; otherwise reverts everything.
+Measures the baseline, then runs the supervisor. It profiles and reads
+source (read-only), decides on ONE optimization, and hands the implementation
+to the worker with `delegate_to_worker`. The worker edits files (existing or
+new modules) and sanity-checks, and the supervisor inspects the returned diff,
+delegating fixes if needed (at most `budget.max_worker_delegations`, default
+4). Spinwright then remeasures and accepts if `improvement_threshold` (default
+20%) is met and `verify()` still passes; otherwise it reverts everything.
+
+Whenever the candidate was measured with `verify()` passing, accepted or not,
+the supervisor also writes an **advisory review**: `recommend`, `neutral`, or
+`not_recommended`, with short assessments of performance (is the gain
+general?), complexity, and memory (using the measured peak memory). The review
+never changes acceptance; it's shown in the output and the PR.
 
 ```sh
 spinwright optimize <workspace> --extraction <stem>
-spinwright optimize <workspace> --extraction <stem> --model openai/gpt-4o
+spinwright optimize <workspace> --extraction <stem> --worker-model ollama/glm-5.2
 ```
 
 On accept: commits to the working branch. On reject: prints the rejection
-reason + a truncated diff of what the LLM tried.
+reason + a truncated diff of what was tried.
 
 ### `run` — full agent loop
 
@@ -180,14 +215,23 @@ commit was made, and 1 when nothing survives or the regression check fails.
 
 ## Model selection
 
-The `--model` flag (or `[models].model` in `spinwright.toml`) picks the LLM.
+Spinwright uses two model roles, each any provider:
+
+| Role | Does | Flag | Config | Default |
+|---|---|---|---|---|
+| supervisor | analysis, delegation, harness and patch reviews | `--supervisor-model` | `[models] supervisor` | `anthropic/claude-opus-5-5` |
+| worker | writes harnesses and patches, runs tools | `--worker-model` | `[models] worker` | `anthropic/claude-haiku-5-5` |
+
+`--model` (or `[models] model`) sets both roles at once; the role-specific
+flags and keys take precedence. Tokens are reported per role.
+
 Four providers; explicit `provider/model_id` always works, bare names are
 auto-routed via heuristics.
 
 | Spec | Provider | Heuristic for bare names |
 |---|---|---|
-| `anthropic/claude-opus-4-7` | Anthropic API | bare `claude-*` |
-| `openai/gpt-4o`, `openai/o4-mini` | OpenAI API | bare `gpt-*`, `o[1-9]-*` |
+| `anthropic/claude-opus-5-5`, `anthropic/claude-haiku-5-5` | Anthropic API | bare `claude-*` |
+| `openai/gpt-5-mini`, `openai/gpt-4o` | OpenAI API | bare `gpt-*`, `o[1-9]-*` |
 | `ollama/glm-5.2` | Ollama Cloud (default) or self-hosted | none — always prefix |
 | `openrouter/anthropic/claude-sonnet-4.6` | [OpenRouter](https://openrouter.ai) | none — always prefix |
 
@@ -224,12 +268,16 @@ walltime_repeats = 3
 
 [budget]
 max_patches_proposed = 1     # optimization iterations per `run`
-max_extraction_turns = 100   # turn cap per LLM conversation
+max_extraction_turns = 100   # turn cap per LLM conversation (any role)
+max_worker_delegations = 4   # delegate_to_worker calls per attempt
+max_extraction_revisions = 1 # worker revisions after the supervisor's harness review
 max_wall_clock_minutes = 15
 tokens_per_run = 2_000_000
 
 [models]
-model = "claude-opus-4-7"    # or "openai/gpt-4o", "ollama/glm-5.2"
+supervisor = "anthropic/claude-opus-5-5"
+worker = "anthropic/claude-haiku-5-5"   # e.g. "ollama/glm-5.2", "openrouter/openai/gpt-5-mini"
+# model = "..."                          # shorthand: one spec for both roles
 ```
 
 ## End-to-end local recipe
@@ -248,6 +296,19 @@ spinwright run      "$WS" --extraction "$STEM" --test-path static_frame/test/uni
 cat ./spinwright-runs/run_*/PR.md
 ```
 
+## Development
+
+```sh
+pip install -e '.[dev]'
+pytest                 # fast suite (~30 s); slow tests are deselected
+pytest -m slow         # end-to-end pipeline tests with a fake LLM (~65 s)
+pytest -m ""           # everything
+ruff check && ruff format --check
+```
+
+No test calls a real LLM or needs API keys. Run `pytest -m slow` before a
+release.
+
 ## GitHub Action
 
 Spinwright ships a **reusable workflow**. The
@@ -259,7 +320,7 @@ stub.
 1. Add the API key as a repository secret:
    - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or
      `OLLAMA_API_KEY` — whichever
-     matches the model you'll target.
+     matches the models you'll use (both, if the roles use different providers).
 2. Drop the caller stub from
    [`examples/github-action.yml`](./examples/github-action.yml) at
    `.github/workflows/spinwright.yml` in the target repo.
@@ -278,7 +339,9 @@ tab). Useful inputs:
 | `test_path` | blank | Repo-relative subtree; scopes BOTH auto-select AND the regression check |
 | `requirements` | blank | Repo-relative path to a requirements file, forwarded to `prep -r` |
 | `extras` | blank | Comma-separated `[project.optional-dependencies]` extras |
-| `model` | blank ⇒ config default | e.g. `openai/gpt-4o`, `ollama/glm-5.2` |
+| `supervisor_model` | blank ⇒ config default | e.g. `anthropic/claude-opus-5-5` |
+| `worker_model` | blank ⇒ config default | e.g. `anthropic/claude-haiku-5-5`, `ollama/glm-5.2` |
+| `model` | blank | one spec for both roles (the two above take precedence) |
 | `always_publish` | false | Open a review PR even when no patch clears the gate |
 
 The reusable workflow also accepts `skip_regression` (default **true**, since
@@ -288,7 +351,7 @@ blank ⇒ Ollama Cloud), `python_version` (default 3.14) and
 The Action uses `slow_threshold_seconds = 0.05` for auto-selection.
 
 The workflow runs on `ubuntu-latest` with valgrind, picks up the right API
-key based on the model spec, runs the pipeline, opens a PR via `gh pr create`
+keys based on the model specs, runs the pipeline, opens a PR via `gh pr create`
 when there is a surviving patch (or an `always_publish` review commit), and uploads the per-run artifacts (`PR.md` + `run_summary.json`)
 either way.
 
@@ -296,7 +359,7 @@ either way.
 
 - **Reusable-workflow secrets aren't conditionally required.** All four
   API-key secrets are declared `required: false`; if the wrong one is set
-  for the chosen model, spinwright raises a clear `MissingAPIKeyError` early.
+  for a chosen model, spinwright raises a clear `MissingAPIKeyError` early.
 - **`gh pr create` runs from the checkout, not from spinwright.** The
   workflow fetches commits from spinwright's working branch into the
   actions/checkout-authenticated copy, then pushes from there. This keeps

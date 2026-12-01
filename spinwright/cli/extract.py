@@ -7,6 +7,7 @@ from typing import Callable
 
 from spinwright import config as cfg_mod
 from spinwright.extraction import extract as extract_mod
+from spinwright.cli._models import build_roles
 from spinwright.llm import factory as factory_mod
 from spinwright.llm.providers.base import Provider
 from spinwright.repo import workspace as workspace_mod
@@ -76,6 +77,15 @@ def _report(result: extract_mod.ExtractionResult, ws: workspace_mod.Workspace) -
                 f"cache_w={c.cache_creation_input_tokens} cache_r={c.cache_read_input_tokens}"
             )
             print(f"  turns:   {len(c.turns)}  stop_reason={c.stop_reason}")
+        if result.reviews:
+            final = result.reviews[-1]
+            print(
+                f"  supervisor review (advisory): {final.verdict} after "
+                f"{len(result.revision_conversations)} revision round(s)"
+            )
+            feedback = " ".join((final.error or final.feedback).split())
+            if feedback:
+                print(f"    {feedback}")
         # The --extraction arg is a stem (see cli._extraction_arg) so paste this
         # exactly and you can also drop it into `optimize` / `run`.
         stem = result.extraction_path.stem if result.extraction_path else ""
@@ -103,6 +113,11 @@ def _report(result: extract_mod.ExtractionResult, ws: workspace_mod.Workspace) -
         )
 
 
+def _progress(msg: str) -> None:
+    """Stream agent progress to stderr (flushed for CI logs)."""
+    print(f"[spinwright] {msg}", file=sys.stderr, flush=True)
+
+
 def run(
     args: argparse.Namespace,
     *,
@@ -110,20 +125,20 @@ def run(
 ) -> int:
     cfg = _load_config(args.config)
     ws = _resolve_workspace(args.workspace)
-    model_spec = args.model or cfg.models.model
-
-    try:
-        provider, model_id = provider_factory(model_spec)
-    except (factory_mod.MissingAPIKeyError, factory_mod.AmbiguousModelSpecError) as e:
-        print(f"error: {e}", file=sys.stderr)
+    models = build_roles(
+        args,
+        cfg,
+        lambda sup, wrk: factory_mod.make_roles(sup, wrk, factory=provider_factory),
+    )
+    if models is None:
         return 2
 
     result = extract_mod.extract(
         ws=ws,
         nodeid=args.test,
         config=cfg,
-        provider=provider,
-        model=model_id,
+        models=models,
+        on_progress=_progress,
     )
     _report(result, ws)
     return 0 if result.success else 1

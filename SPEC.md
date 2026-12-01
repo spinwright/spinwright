@@ -6,9 +6,9 @@ This document describes Spinwright **as built** (v1.1.0, last code change 2026-1
 
 ## 1. Overview
 
-Spinwright is a small, purpose-built coding agent. Given a Python repository, it discovers slow pytest tests (or is given one), uses an LLM to extract a test into a clean repeatable `setup/run/verify` harness, measures a baseline, profiles with cProfile, and runs a bounded loop in which an LLM proposes a single edit targeted at a hot function. The orchestrator measures each edit, accepts it if it clears an improvement gate, optionally checks the test suite for regressions, and writes a PR (title + body) bundling the surviving patches.
+Spinwright is a small, purpose-built coding agent. Given a Python repository, it discovers slow pytest tests (or is given one), uses LLMs to extract a test into a clean repeatable `setup/run/verify` harness, measures a baseline, profiles with cProfile, and runs a bounded loop in which a supervisor model directs a worker model to make a single edit targeted at a hot function. The orchestrator measures each edit, accepts it if it clears an improvement gate, has the supervisor write an advisory review of its trade-offs, optionally checks the test suite for regressions, and writes a PR (title + body) bundling the surviving patches.
 
-The orchestrator is plain Python (`spinwright/optimization/`, `spinwright/cli/run.py`, `spinwright/pr/`). It owns the outer loop, budgets, measurement, commits, regression checking and PR assembly. The LLM is used for exactly two kinds of conversation — test extraction and patch proposal — each with a small curated tool set. The LLM can be Anthropic, OpenAI, or Ollama (§4.2).
+The orchestrator is plain Python (`spinwright/optimization/`, `spinwright/cli/run.py`, `spinwright/pr/`). It owns the outer loop, budgets, measurement, commits, regression checking and PR assembly. LLMs play two roles (§4.2): a **supervisor** (strong model) that analyzes, directs, and reviews, and a **worker** (cheap model) that writes code and runs tools. They take part in four kinds of conversation — harness writing (worker), harness review (supervisor), optimization (supervisor delegating to worker conversations), and patch review (supervisor) — each with a small curated tool set. Each role can use Anthropic, OpenAI, OpenRouter, or Ollama.
 
 The motivating target is the static-frame repository, but Spinwright works against any pip-installable pure-Python repository with a pytest-runnable suite. Both `unittest`-style and plain `pytest`-style tests are supported; pytest is the discovery and execution runner.
 
@@ -30,7 +30,7 @@ The motivating target is the static-frame repository, but Spinwright works again
 - Windows support.
 - Optimizations requiring new C extensions, Cython, or Rust modules. Pure-Python edits only. Swapping a pure-Python implementation for an already-available stdlib/NumPy/SciPy equivalent is allowed.
 - Algorithmic refactors that change public APIs.
-- Memory profiling and memory-focused optimization.
+- Memory-focused optimization. (Peak memory per `run()` call is *measured* and weighed by the supervisor's review, §6.1/§7.6, but is not a gate.)
 - Cross-version Python testing within a single run.
 - GPU-related work.
 - Multi-test parallel optimization; one test per pipeline run.
@@ -47,13 +47,15 @@ Spinwright is a set of CLI commands sharing a *workspace* (a directory holding a
 2. spinwright candidates <ws>        Run the suite once with --durations=0,
                                      keep tests ≥ slow threshold, AST eligibility
                                      filter, list slowest first. (No LLM.)
-3. spinwright extract <ws> --test N  LLM writes <corpus_dir>/<sanitized_id>.py
+3. spinwright extract <ws> --test N  Worker writes <corpus_dir>/<sanitized_id>.py
                                      (setup/run/verify). Orchestrator sanity-runs
-                                     it once, writes .NOTES.md, commits.
+                                     it; supervisor reviews it (worker revises if
+                                     asked); writes .NOTES.md, commits.
 4. spinwright measure <ws> ...       (optional) Wall time + Callgrind of the harness.
 5. spinwright run <ws> --extraction  Optimization loop (§7): measure baseline,
-                                     repeat {cProfile → pick focus → LLM proposes
-                                     ONE edit → measure → accept+commit or revert}
+                                     repeat {cProfile → pick focus → supervisor
+                                     delegates ONE edit to the worker → measure →
+                                     supervisor review → accept+commit or revert}
                                      until a budget stops it. Then optional
                                      regression check (§7.5), then build PR.md and
                                      run_summary.json in the run directory.
@@ -72,17 +74,19 @@ There is no implicit cloning in `extract`/`run`/`measure`/`optimize`; they requi
 spinwright/
 ├── __init__.py            # __version__
 ├── config.py              # spinwright.toml schema + loader (§9)
+├── envfile.py             # built-in ./.env loader (§4.2)
 ├── platform.py            # Linux/macOS detection
 ├── run_log.py             # run id, run dir, PR.md + run_summary.json (§14)
-├── cli/                   # argparse entrypoint; one module per subcommand
+├── cli/                   # argparse entrypoint; one module per subcommand;
+│                          #   _models.py resolves --supervisor/--worker/--model
 │                          #   prep, candidates, extract, measure, optimize, run
 ├── extraction/
 │   ├── discovery.py       # pytest --durations=0 runner + parser
 │   ├── eligibility.py     # AST eligibility rules (§5.2)
-│   └── extract.py         # LLM extraction conversation, sanity check, NOTES, commit
+│   └── extract.py         # worker extraction, sanity check, supervisor review, NOTES, commit
 ├── llm/
 │   ├── dispatch.py        # provider-agnostic tool-use conversation loop
-│   ├── factory.py         # model-spec routing + API-key resolution
+│   ├── factory.py         # model-spec routing, API-key resolution, ModelRoles
 │   └── providers/         # base, anthropic, openai, ollama, openrouter
 ├── measurement/
 │   ├── walltime.py        # timeit autorange driver wrapper
@@ -92,7 +96,8 @@ spinwright/
 │   └── drivers/           # scripts executed inside the target venv
 ├── optimization/
 │   ├── loop.py            # multi-iteration loop, focus selection, budgets
-│   ├── optimize.py        # one iteration: LLM conversation + measure + gate
+│   ├── optimize.py        # one iteration: supervisor + delegated workers, measure, gate
+│   ├── review.py          # advisory supervisor reviews (patch, harness)
 │   └── regression.py      # post-loop pytest + linear revert / drop-all
 ├── pr/
 │   ├── builder.py         # PR title + body rendering (§10)
@@ -114,29 +119,37 @@ spinwright/
 ### 4.1 Control Flow
 
 - The **orchestrator** (plain Python) owns the workspace, budgets, baselines, measurement, git commits, regression check, and PR construction. None of these are LLM tools.
-- The **LLM** is invoked at two decision points, each a self-contained tool-use conversation driven by `llm.dispatch.run_conversation`:
-  1. **Extraction** (`extraction/extract.py`) — rewrite one test as a harness.
-  2. **Optimization** (`optimization/optimize.py`) — given a focus function, propose one edit.
+- **LLMs** are invoked at these points, each a self-contained tool-use conversation driven by `llm.dispatch.run_conversation`:
+  1. **Extraction** (`extraction/extract.py`) — the worker rewrites one test as a harness; after the sanity check the supervisor reviews it (`optimization/review.py`), and the worker may revise (§5.3).
+  2. **Optimization** (`optimization/optimize.py`) — given a focus function, the supervisor analyzes and calls `delegate_to_worker`; each call runs a separate worker conversation that edits and sanity-checks (§7.2).
+  3. **Patch review** (`optimization/review.py`) — the supervisor judges a measured patch (§7.6).
 - Tool results are sent back to the model as JSON (`json.dumps(indent=2)`), unsummarized. Tool exceptions are returned to the model as `is_error` results rather than aborting.
-- Per-conversation turn cap is `budget.max_extraction_turns` (default 100) for both conversation types; `max_tokens` per response is 8192.
+- Per-conversation turn cap is `budget.max_extraction_turns` (default 100) for every conversation (any role); `max_tokens` per response is 8192.
 - Budgets (tokens, wall clock, iterations) are checked by the loop **between** optimization iterations; an in-flight conversation is not interrupted.
 
 ### 4.2 Model Selection
 
-- A single model spec serves all LLM work (extraction + optimization). Default: `claude-opus-4-7`. Override per invocation with `--model` (on `extract`, `optimize`, `run`) or the workflow `model` input; persist in `spinwright.toml` as `[models] model = "..."`.
+- **Two roles**, each any model spec (`ModelConfig` in `config.py`; `ModelRoles` in `llm/factory.py`):
+
+  | Role | Used for | Default |
+  |---|---|---|
+  | supervisor | optimization analysis + delegation, harness review, patch review | `anthropic/claude-opus-5-5` |
+  | worker | harness writing/revision, delegated optimization tasks (edits, `run_python`, profiling) | `anthropic/claude-haiku-5-5` |
+
+  Resolution per role: `--supervisor-model` / `--worker-model` > `--model` (both roles) > `[models] supervisor` / `worker` > `[models] model` (both) > default. The same precedence applies to the workflow inputs `supervisor_model`, `worker_model`, `model`. `make_roles` builds both providers eagerly (one shared instance when the specs match), so a missing key for either role fails before any work.
 - **Routing** (`llm/factory.py`):
 
   | Spec form | Provider | Example |
   |---|---|---|
-  | `anthropic/<model_id>` | Anthropic SDK | `anthropic/claude-opus-4-7` |
-  | `openai/<model_id>` | OpenAI Chat Completions API | `openai/gpt-4o` |
+  | `anthropic/<model_id>` | Anthropic SDK | `anthropic/claude-opus-5-5` |
+  | `openai/<model_id>` | OpenAI Chat Completions API | `openai/gpt-5-mini` |
   | `ollama/<model_id>` | Ollama via OpenAI-compat (`$OLLAMA_HOST/v1`; default Ollama Cloud `https://ollama.com`) | `ollama/kimi-k2.7-code` |
   | `openrouter/<org>/<model>` | OpenRouter via OpenAI-compat (`https://openrouter.ai/api/v1`); everything after the first `/` is the OpenRouter model id | `openrouter/anthropic/claude-sonnet-4.6` |
-  | bare `claude-*` / `claude_*` | anthropic (heuristic) | `claude-opus-4-7` |
-  | bare `gpt-*` / `o[1-9]…` | openai (heuristic) | `gpt-4o`, `o4-mini` |
+  | bare `claude-*` / `claude_*` | anthropic (heuristic) | `claude-haiku-5-5` |
+  | bare `gpt-*` / `o[1-9]…` | openai (heuristic) | `gpt-5-mini`, `gpt-4o` |
   | anything else | `AmbiguousModelSpecError` — use `provider/model` | — |
 
-- **API key resolution** (eager, in `make_provider`):
+- **API key resolution** (eager, in `make_provider`). Keys come from the process environment. At CLI startup, `spinwright/envfile.py` loads `./.env` (current directory) with a built-in parser, setting only variables not already present (so real env vars and CI secrets win) and logging the loaded key names, never values, to stderr. Syntax: `KEY=value`, optional `export`, `#` comments, single quotes (verbatim) and double quotes (`\n \t \" \\` escapes); no interpolation or multi-line values; unparseable lines are skipped with a warning naming only their line numbers.
 
   | Provider | Env var | Required? |
   |---|---|---|
@@ -145,9 +158,9 @@ spinwright/
   | openrouter | `OPENROUTER_API_KEY` (passed explicitly; never falls back to `OPENAI_API_KEY`). Requests carry OpenRouter's optional app-attribution headers (`HTTP-Referer` = spinwright repo URL, `X-OpenRouter-Title: spinwright`). | yes |
   | ollama | `OLLAMA_API_KEY` for Ollama Cloud (default). Setting a non-empty `OLLAMA_HOST` targets a self-hosted server and no key is required (a placeholder is sent). | cloud: yes |
 
-- **Provider abstraction.** All providers normalize to Anthropic-style content blocks (`text` / `tool_use`), Anthropic `stop_reason` vocabulary, and `input_tokens`/`output_tokens` usage. The dispatch loop is provider-agnostic.
+- **Provider abstraction.** All providers normalize to Anthropic-style content blocks (`text` / `tool_use`), Anthropic `stop_reason` vocabulary, and `input_tokens`/`output_tokens` usage. The dispatch loop is provider-agnostic. The OpenAI provider sends the output cap as `max_completion_tokens` (OpenAI's reasoning models — gpt-5*, o-series — reject `max_tokens`); the Ollama and OpenRouter subclasses send `max_tokens`. A truncated reply (`finish_reason="length"`) maps to `max_tokens` even if it carries a (possibly half-written) tool call, so it is never executed.
 - **Caching.** A `cache_control: ephemeral` marker is placed on the system block (which, given Anthropic's prefix ordering, also covers the tool definitions). The OpenAI/Ollama/OpenRouter providers flatten the system prompt and drop the marker.
-- **Token accounting.** Per conversation, input/output/cache-read/cache-write tokens are accumulated. Only `input_tokens + output_tokens` of *optimization* conversations count toward `budget.tokens_per_run`; extraction tokens are not counted.
+- **Token accounting.** Per conversation, input/output/cache-read/cache-write tokens are accumulated. `input_tokens + output_tokens` of every *optimization-phase* conversation — supervisor, each worker delegation, and the patch review — count toward `budget.tokens_per_run`; `LoopResult` also reports `supervisor_tokens` (incl. reviews) and `worker_tokens`. Extraction tokens are not counted.
 
 ### 4.3 Implementation Language
 
@@ -183,7 +196,7 @@ Callers pick the test: the GitHub Action takes the first nodeid (`| head -1`). S
 
 ### 5.3 Extraction (`spinwright extract`)
 
-The extraction conversation (tools: `list_tests`, `get_test_source`, `read_source`, `write_file`, `edit_file`, `run_python` — §8.1) produces:
+The **worker** model's extraction conversation (tools: `list_tests`, `get_test_source`, `read_source`, `write_file`, `edit_file`, `run_python` — §8.1) produces:
 
 ```
 <repo>/<corpus_dir>/<sanitized_id>.py
@@ -214,12 +227,13 @@ The prompt explicitly encourages the LLM to **scale up input sizes** where obvio
 
 After the conversation, the orchestrator:
 1. **Sanity-checks** the harness: `setup → run → verify` once in a subprocess of the target venv (30 s timeout), expecting a `SANITY_OK` marker. On failure nothing is committed (the `.py` is left on disk) and the error is reported. There is no automatic retry.
-2. Writes `<sanitized_id>.NOTES.md` with: source nodeid, repo-relative source path, test kind, source commit SHA (workspace HEAD), UTC extraction timestamp, Spinwright version. (`run` parses this back to label the PR.)
-3. Commits all three files as `spinwright: extract {nodeid}` with author `spinwright <spinwright@localhost>`.
+2. **Supervisor review** (advisory; `review.review_extraction`): the supervisor sees the original test source and the harness (it may `read_source`) and calls `submit_extraction_review` with `approve` or `revise` + feedback, checking fidelity (same code paths, real work in `run()`, original assertions kept in `verify()`, deterministic `setup()`, sensible scale-up, no state mutation across calls). On `revise`, the worker gets a revision conversation with the feedback (same tools), followed by a new sanity check and review, up to `budget.max_extraction_revisions` rounds (default 1). A revision that fails the sanity check (or deletes the file) is rolled back to the last passing harness and the loop stops. The final verdict does not block the commit. A review that errors or never calls the submit tool is recorded as `error` / `unknown`.
+3. Writes `<sanitized_id>.NOTES.md` with: source nodeid, repo-relative source path, test kind, source commit SHA (workspace HEAD), UTC extraction timestamp, Spinwright version, worker and supervisor specs, and a "Supervisor review" section (final verdict, revision rounds, feedback). (`run` parses the nodeid back to label the PR.)
+4. Commits all three files as `spinwright: extract {nodeid}` with author `spinwright <spinwright@localhost>`.
 
 ### 5.4 Reusing Extractions
 
-Not implemented: `extract` always runs the LLM and overwrites. See §18.
+Not implemented: `extract` always runs the LLMs and overwrites. See §18.
 
 ## 6. Measurement
 
@@ -227,7 +241,7 @@ Both measurements run the same harness in a **fresh subprocess** of the target v
 
 ### 6.1 Wall Time
 
-`timeit.Timer.autorange` picks N so one repeat takes ≥ 0.2 s, then runs `measurement.walltime_repeats` repeats (default **3**; `measure --repeats` overrides). Reports best, median and stddev (0 when one repeat). `verify(state)` runs once after all repeats.
+`timeit.Timer.autorange` picks N so one repeat takes ≥ 0.2 s, then runs `measurement.walltime_repeats` repeats (default **3**; `measure --repeats` overrides). Reports best, median and stddev (0 when one repeat). After the timed repeats, one more `run(state)` call runs under `tracemalloc` to record **peak memory per call** (`peak_memory_bytes`: peak bytes allocated during the call; Python and NumPy allocations are traced). It is reported in the CLI, the PR measurements table, and to the patch reviewer, but is not part of the gate. `verify(state)` runs once at the end.
 
 ### 6.2 Callgrind Instructions (Linux)
 
@@ -266,17 +280,18 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
 ### 7.1 Loop State
 
 - `baseline` wall time and Callgrind result for the original HEAD (for reporting).
-- `iterations`: per-iteration records (focus, conversation, diff, measurements, improvement, accepted/rejected reason, commit SHA).
+- `iterations`: per-iteration records (focus, supervisor conversation, worker conversations, diff, measurements incl. peak memory, improvement, accepted/rejected reason, commit SHA, advisory review).
 - `explored`: list of `"{filename}:{lineno}:{funcname}"` keys. Every attempted focus is added, accepted or rejected, so no function is selected twice in a run.
-- Token and wall-clock spend.
+- Token spend (total and per role) and wall-clock spend.
 
 ### 7.2 One Iteration
 
 1. Run cProfile on the harness (200 iterations) and select the **focus**: the top-cumtime entry whose file is inside the repo, not in the corpus dir, not a `<module>`/`<lambda>`/comprehension/genexpr frame, and not in `explored`. No candidate → stop (`no_remaining_bottlenecks`).
-2. `optimize_once`: measure the current baseline (wall time + Callgrind), then start one LLM conversation with the harness source, baseline numbers, and a `FocusHint` for the chosen function. The prompt is single-shot: the model may profile and read source, then makes **one** edit and ends its turn.
-3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
-4. Measure the candidate. Verify failure, crash, uncomputable or below-threshold improvement → reject, `git checkout` all tracked changes, and delete the new files.
-5. Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
+2. `optimize_once`: measure the current baseline (wall time + Callgrind + peak memory), then start the **supervisor** conversation with the harness path, baseline numbers, and a `FocusHint` for the chosen function. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. Each `delegate_to_worker(task)` call runs a separate **worker** conversation (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, sanity-check with `run_python`), and returns `{worker_summary, stop_reason, turns, diff, delegations_remaining}` to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
+3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Every new path seen during the attempt is tracked, since intent-to-add files no longer list as untracked; ones deleted again are dropped from the index. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
+4. Measure the candidate. Verify failure, crash or uncomputable improvement → reject, `git checkout` all tracked changes, and delete the new files.
+5. If the candidate was measured and `verify` passed, the supervisor writes an advisory **patch review** (§7.6) before the gate decision is applied (so `read_source` still sees the patched code).
+6. Below threshold → reject and revert as in step 4. Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
 
 ### 7.3 Stopping Conditions
 
@@ -305,11 +320,15 @@ Runs after the loop in `spinwright run` only when at least one patch was accepte
 
 Cherry-pick conflicts silently skip that commit. Dropped commits are listed in the PR body.
 
+### 7.6 Supervisor Patch Review (advisory)
+
+`review.review_patch` runs a supervisor conversation for every candidate that was measured with `verify` passing, whether accepted or below threshold (so `--always-publish` review attempts carry one too). Input: gate outcome, metric and threshold, focus, baseline → candidate median wall time, peak memory and Callgrind instructions (with % deltas), the supervisor's own summary, and the diff (capped at 40,000 chars). Tools: `read_source` and `submit_review`. The supervisor weighs the gain (general across input sizes, or benchmark-tuned?) against added complexity/risk and memory, and submits `verdict` ∈ {`recommend`, `neutral`, `not_recommended`} plus short `performance`, `complexity`, `memory` assessments and a `summary`. It is **advisory**: it never changes acceptance. A review that never calls `submit_review` keeps its final text as the summary with verdict `unknown`; an exception is recorded as verdict `error`. The review is stored on `OptimizationResult.review`, printed by `optimize`/`run`, serialized to `run_summary.json`, and rendered in the PR (§10.2).
+
 ## 8. Tool Surface
 
-Tools are bound per conversation in `tools/registry.py`. Paths are confined to the workspace. The harness path is closed over by the tools, not passed as a parameter. Results are JSON.
+Tools are bound per conversation in `tools/registry.py` (review tools in `optimization/review.py`). Paths are confined to the workspace. The harness path is closed over by the tools, not passed as a parameter. Results are JSON.
 
-### 8.1 Extraction Conversation
+### 8.1 Extraction Conversation (worker)
 
 | Tool | Parameters | Purpose |
 |---|---|---|
@@ -320,7 +339,9 @@ Tools are bound per conversation in `tools/registry.py`. Paths are confined to t
 | `edit_file` | `path`, `old_string`, `new_string` | Exact-match replacement; `old_string` must be unique |
 | `run_python` | `code`, `timeout_seconds?` (30) | Run a snippet in the target venv |
 
-### 8.2 Optimization Conversation
+### 8.2 Optimization Conversations
+
+The **worker** (`build_worker_tools`) gets the full set below. The **supervisor** (`build_supervisor_tools`) gets only the read-only `profile_cprofile`, `read_source`, `git_diff`, plus `delegate_to_worker(task)` (§7.2); it cannot edit files or run code. For both, `git_diff` includes new source files (the orchestrator's new-file tracker, §7.2).
 
 | Tool | Parameters | Purpose |
 |---|---|---|
@@ -329,9 +350,13 @@ Tools are bound per conversation in `tools/registry.py`. Paths are confined to t
 | `edit_file` | `path`, `old_string`, `new_string` | As above |
 | `write_file` | `path`, `content` | As above |
 | `run_python` | `code`, `timeout_seconds?` | As above |
-| `git_diff` | — | Diff of tracked files vs HEAD (the orchestrator's own diff also includes new source files; §7.2) |
+| `git_diff` | — | Diff vs HEAD, including new source files |
 | `git_revert_path` | `path` | `git checkout HEAD -- path` |
 | `git_revert_all` | — | Revert all tracked changes |
+
+### 8.3 Review Conversations (supervisor)
+
+Harness review: `read_source`, `submit_extraction_review(verdict: approve|revise, feedback)`. Patch review: `read_source`, `submit_review(verdict, performance, complexity, memory, summary)`. The submit handler captures its input; the conversation then ends.
 
 Edits are not syntax-checked (`compile()`) before measurement; a broken edit surfaces as a driver crash and is rejected. Measurement, commit, regression and PR operations are orchestrator-only.
 
@@ -365,10 +390,15 @@ autoscale_min_instructions = 1_000_000_000
 tokens_per_run = 2_000_000     # optimization tokens only; <= 0 disables
 max_patches_proposed = 1       # optimization iterations; <= 0 disables
 max_wall_clock_minutes = 15    # <= 0 disables
-max_extraction_turns = 100     # per-conversation turn cap (extraction AND optimization)
+max_extraction_turns = 100     # per-conversation turn cap (every conversation, any role)
+max_worker_delegations = 4     # delegate_to_worker calls per optimization attempt
+max_extraction_revisions = 1   # worker revisions after a "revise" harness review
 
 [models]
-model = "claude-opus-4-7"      # provider/model or bare claude-*/gpt-*/o[1-9]*
+supervisor = ""                # "" ⇒ model, else "anthropic/claude-opus-5-5"
+worker = ""                    # "" ⇒ model, else "anthropic/claude-haiku-5-5"
+model = ""                     # shorthand for both roles
+# each: provider/model or bare claude-*/gpt-*/o[1-9]*
 
 [pr]
 mode = "local"                 # or "github_action"
@@ -386,7 +416,7 @@ branch_prefix = "spinwright/"  # workspace branch is <prefix>prep
 spinwright / {test_name} / {±delta} / {model_short}
 ```
 
-`test_name` is the last `::` segment of the source nodeid (or the extraction stem); `delta` is the total gate-metric change rounded to a whole percent (e.g. `-51%`); `model_short` is the model spec without its `provider/` prefix. Variants:
+`test_name` is the last `::` segment of the source nodeid (or the extraction stem); `delta` is the total gate-metric change rounded to a whole percent (e.g. `-51%`); `model_short` is the supervisor's spec without its `provider/` prefix, or `{supervisor}+{worker}` (both short) when the roles use different models. Variants:
 
 - review attempt: `spinwright / {test} / review {±delta} / {model}`, or `… / review (no measurable change) / …`
 - nothing to publish: `spinwright / {test} / no improvements / {model}`
@@ -394,11 +424,11 @@ spinwright / {test_name} / {±delta} / {model_short}
 ### 10.2 Body
 
 1. `## Summary` — number of patches, affected modules (derived from diff paths), total improvement and which metric gated ("Callgrind instruction count" or "median wallclock"). Notes any patches dropped by the regression check.
-2. `## Measurements` — `| Metric | Baseline | After | Δ |` with rows: Callgrind instructions (per call), Wallclock median (µs), Wallclock best (µs), Wallclock stddev (µs).
+2. `## Measurements` — `| Metric | Baseline | After | Δ |` with rows: Callgrind instructions (per call), Wallclock median (µs), Wallclock best (µs), Wallclock stddev (µs), Peak memory per call (bytes).
 3. `## Test` — harness path, derived-from nodeid, source commit, and (if the regression check ran) whether the suite was green.
-4. `## Bottlenecks and Changes` — per patch: `### Patch {i}: \`{first changed path}\``, the model's final summary, local impact on the gate metric (with wall-time/Callgrind sub-bullets), commit SHA, and a `diff` block truncated to 60 lines.
+4. `## Bottlenecks and Changes` — per patch: `### Patch {i}: \`{first changed path}\``, the supervisor's final summary, local impact on the gate metric (with wall-time/Callgrind sub-bullets), commit SHA, the advisory **Supervisor review** (verdict badge — ✅ recommend / ➖ neutral / ⚠️ not recommended — performance/complexity/memory bullets and summary), and a `diff` block truncated to 60 lines.
 5. `## Dropped patches` — only when the regression check dropped commits.
-6. `## Notes` — `Generated by Spinwright v{version} using {model spec}.` and `Run ID: {run_id}.`
+6. `## Notes` — `Generated by Spinwright v{version} using supervisor {spec} and worker {spec}.` and `Run ID: {run_id}.`
 
 ### 10.3 Review PRs (`--always-publish`)
 
@@ -418,13 +448,17 @@ spinwright <command> ...
 
 spinwright prep <repo> [-w PATH] [--ref REF] [--extras A,B] [-r FILE]... [--config F]
 spinwright candidates <ws> [--test-path P]... [--json | --nodeids] [--limit 50] [--config F]
-spinwright extract <ws> --test NODEID [--model SPEC] [--config F]
+spinwright extract <ws> --test NODEID [MODEL FLAGS] [--config F]
 spinwright measure <ws> --extraction NAME [--repeats K] [--json] [--config F]
-spinwright optimize <ws> --extraction NAME [--model SPEC] [--config F]
-spinwright run <ws> --extraction NAME [--model SPEC] [--config F]
+spinwright optimize <ws> --extraction NAME [MODEL FLAGS] [--config F]
+spinwright run <ws> --extraction NAME [MODEL FLAGS] [--config F]
                [--skip-regression] [--test-path P]... [--no-pr] [--always-publish]
                [--runs-dir ./spinwright-runs]
+
+MODEL FLAGS: [--supervisor-model SPEC] [--worker-model SPEC] [--model SPEC]
 ```
+
+- Model flags: `--model` sets both roles; the role flags take precedence (§4.2). The LLM commands print the resolved roles to stderr, stream per-role progress (`supervisor:`, `worker:`, `reviewer:` prefixes), and report per-role tokens and the review verdict.
 
 - `<repo>` is a local path or git URL. `prep` prints only the workspace path on stdout (progress on stderr), suitable for `WS=$(spinwright prep …)`. Without `-w` a `mkdtemp` directory is used; with `-w` the directory must be empty or absent. Workspaces are never deleted by Spinwright.
 - `<ws>` must be an existing prep'd workspace (`<ws>/repo/.git` and `<ws>/.venv`); other commands never clone implicitly.
@@ -433,6 +467,7 @@ spinwright run <ws> --extraction NAME [--model SPEC] [--config F]
   - `RUN_DIR=<path>`
   - `SURVIVING_PATCHES=<n>`
   - `PUBLISH=1|0` — 1 if there are surviving patches or a review attempt was committed.
+- Every command loads `./.env` before running (§4.2).
 - Exit codes: `run` returns 1 when no patches survive and no `--always-publish` review commit was made, or when the regression check failed; else 0 (a published review PR is a success). `optimize` returns 0 iff the patch was accepted.
 
 ## 12. GitHub Action
@@ -447,7 +482,7 @@ Target repos copy the stub to `.github/workflows/spinwright.yml` and pin `@ref`;
 
 ### 12.1 Secrets
 
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY` (all optional; supply the one the model spec needs — `make_provider` names any missing variable). `GITHUB_TOKEN` is used as `GH_TOKEN` for `gh pr create`. Job permissions: `contents: write`, `pull-requests: write`; `ubuntu-latest`, 90-minute timeout.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY` (all optional; supply the ones the supervisor and worker specs need — `make_roles` names any missing variable). `GITHUB_TOKEN` is used as `GH_TOKEN` for `gh pr create`. Job permissions: `contents: write`, `pull-requests: write`; `ubuntu-latest`, 90-minute timeout.
 
 ### 12.2 Inputs (`optimize.yml`)
 
@@ -459,12 +494,14 @@ Target repos copy the stub to `.github/workflows/spinwright.yml` and pin `@ref`;
 | `extras` | `""` | Extras for the editable install. |
 | `skip_regression` | `true` | Skip the post-loop suite run (CI suites are slow/flaky). |
 | `always_publish` | `false` | Publish a review PR when nothing is accepted (§10.3). |
-| `model` | `""` | Model spec; blank ⇒ Spinwright default. |
+| `supervisor_model` | `""` | Supervisor spec (`--supervisor-model`). |
+| `worker_model` | `""` | Worker spec (`--worker-model`). |
+| `model` | `""` | One spec for both roles (`--model`); role inputs take precedence; all blank ⇒ config/defaults. |
 | `ollama_host` | `""` | Self-hosted Ollama base URL; blank ⇒ Ollama Cloud. |
 | `python_version` | `"3.14"` | Python for the job. |
 | `spinwright_install_spec` | `"spinwright==<version>"` | `pip install` argument. Defaults to the PyPI release matching the workflow's version (kept equal to `spinwright.__version__` by a test); override with `git+https://…@ref` for forks or unreleased code. |
 
-The example stub exposes `test`, `test_path`, `requirements`, `extras`, `model`, `always_publish`, and pins the install spec to a git URL.
+The example stub exposes `test`, `test_path`, `requirements`, `extras`, `supervisor_model`, `worker_model`, `model`, `always_publish`, pins `uses: …@v<version>`, and relies on the workflow's default (PyPI) install spec.
 
 ### 12.3 Pipeline
 
@@ -475,9 +512,9 @@ The example stub exposes `test`, `test_path`, `requirements`, `extras`, `model`,
 5. Write `/tmp/spinwright.toml`: `[pr] mode="local"`, `base_branch=<repo default branch>`, `branch_prefix="spinwright/"`; `[corpus] dir="spinwright"`; `[test_selection] slow_threshold_seconds=0.05`.
 6. `spinwright prep $GITHUB_WORKSPACE --workspace /tmp/sw-ws` (+ requirements/extras).
 7. Choose nodeid: `test` input, else `spinwright candidates … --nodeids | head -1`; fail if none.
-8. `spinwright extract`.
+8. `spinwright extract` (+ model flags).
 9. Compute the extraction stem with `sanitize_test_id`.
-10. `spinwright run --runs-dir $GITHUB_WORKSPACE/spinwright-runs` (+ model, test_path, skip_regression, always_publish), teeing output and grepping `RUN_DIR`, `SURVIVING_PATCHES`, `PUBLISH`. Never fails the job.
+10. `spinwright run --runs-dir $GITHUB_WORKSPACE/spinwright-runs` (+ model flags, test_path, skip_regression, always_publish), teeing output and grepping `RUN_DIR`, `SURVIVING_PATCHES`, `PUBLISH`. Never fails the job.
 11. If `PUBLISH == 1`: fetch `spinwright/prep` from the workspace into the checkout as `spinwright/auto-${{ github.run_id }}`, push, and `gh pr create` with the title taken from PR.md's H1 and `--body-file PR.md`.
 12. Upload the run directory as artifact `spinwright-run-${{ github.run_id }}` (always, if a run dir exists).
 13. Report status.
@@ -530,6 +567,8 @@ Progress is logged to stderr. Raw profiler and callgrind outputs are written to 
 3. Is `max_patches_proposed = 1` (single-shot) the intended default, or a cost-saving setting from model evaluation? It makes `explored` and multi-patch stacking effectively unused.
 4. Should extraction tokens count against `tokens_per_run`?
 5. Should the wall-time fallback gate use the same 20% threshold as Callgrind, given its noise?
+6. The supervisor's patch and harness reviews are advisory. Once there's data on how often a `not_recommended` verdict matches a maintainer's rejection, should it gate (e.g. a config switch to veto), or trigger a revision round like the harness review?
+7. Should the supervisor be allowed to run several worker delegations in parallel (alternative candidates), measuring each and keeping the best?
 
 ## 17. Milestones
 
@@ -552,35 +591,102 @@ Designed at the outset but not built. Retained as direction, not commitment.
 - **Bottleneck history.** `{corpus_dir}/.spinwright/bottleneck_history.json` to skip previously optimized/failed functions whose source hasn't changed; also record repeatedly failing extractions.
 - **Corpus README.** Generated `{corpus_dir}/README.md` explaining the directory.
 - **Regression bisect.** Binary search over accepted patches when no single revert restores green (currently drop-all).
-- **Model tiering & summarization.** Separate models for classification and reasoning; a small model summarizing large tool outputs.
+- **Model tiering & summarization.** *Partly built in 1.1.0 as the supervisor/worker split (§4.2).* Still deferred: a small model summarizing large tool outputs before they reach the supervisor.
 - **Observability.** JSONL log of every LLM turn, tool call and measurement; per-model token usage; retain raw profiler output in the run dir; a `spinwright report <run_id>` command.
 - **Additional tools.** `list_callers(qualname)`; syntax-checking edits with `compile()` before measuring.
 - **Soft-accept** (stacking sub-threshold patches until they jointly cross 20%) — considered and **rejected**; each patch must clear the gate alone.
 
 ## 19. Picking This Up
 
-*Written 2026-11-30, after ~5 months away.*
+*Updated 2026-11-30, at the end of a working session after ~5 months away.*
 
 ### Where things stand
 
-- **Version 1.1.0** (1.0.0 was released to PyPI 2026-06-18) with M1–M5 complete. The pipeline works end to end locally and as a reusable GitHub Action against static-frame.
-- **Tests:** 247 passed, 1 skipped (`pytest -q`, ~80 s). Thirteen slow/LLM-calling tests in `tests/test_optimize.py`, `tests/test_cli_optimize.py`, `tests/test_cli_run.py` and `tests/test_loop.py` are commented out, so the LLM paths have no automated coverage.
-- **Effective behavior is single-shot:** `max_patches_proposed = 1` (previously 10) and a 15-minute wall clock mean a typical `run` is one focus → one edit → one gate decision. The multi-iteration machinery exists but isn't exercised by default.
-- **Recent work was model evaluation** (see `notes.txt`): running the pipeline on static-frame tests with `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result integrated (`test_type_blocks_group_d`), several tests still being evaluated, and one (`test_frame_assign_apply_element_a`) where repeated attempts found nothing. These results live only in notes and PRs; there is no structured record.
-- The default model string (`claude-opus-4-7`) predates the models now being evaluated.
+- **Version 1.1.0, unreleased.** 1.0.0 was released to PyPI on 2026-06-18. 1.1.0 adds everything in "Done this session" below. The pipeline works end to end locally, and as a reusable GitHub Action against static-frame (verified with 1.0.0-era code; not yet re-run in CI with 1.1.0).
+- **Tests:** 269 passed, 1 skipped by default (`pytest`, ~35 s). There are also 14 `slow` tests (`pytest -m slow`, ~70 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
+- **Two model roles.** A supervisor (default `anthropic/claude-opus-5-5`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
+- **Single-shot by default:** `max_patches_proposed = 1` and a 15-minute wall clock, so a typical `run` is one focus → one delegated patch → one gate decision → one review.
+- **First live run with the two roles** (2026-11-30, `optimize` on `test_index_hierarchy_union` in `../spinwright-sf`, Opus supervisor + Haiku worker):
+  - **Accepted:** wall time −39.6% (4.03 → 2.43 ms). Peak memory 1.80 → 1.85 MB.
+  - **Review:** `recommend`. It correctly flagged ~70 added lines, a fallback branch, and reliance on private `_indices`/`_indexers`.
+  - **Delegations:** 3 of 4 used.
+  - **Tokens:** supervisor ~165k in / ~7k out, including the review. Worker ~737k in / ~38k out. The first worker conversation alone ran 22 rounds and used ~531k input tokens, mostly repeated `run_python` benchmarking.
+  - **Where to find it:** the commit `ae72f13` sits on the workspace's `spinwright/prep` branch (scratch).
+- **Earlier model evaluation** (see `notes.txt`) used the single-model design: `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result was integrated (`test_type_blocks_group_d`). Results exist only in notes and PRs.
+
+### Done this session (2026-11-30)
+
+1. **SPEC reconciliation fixes:**
+   - Harness names avoid pytest's default collection patterns (§5.3).
+   - New source files are included in the gated patch, and deleted on reject (§7.2).
+   - `explored` records every attempted focus.
+   - `run` exits 0 after publishing an `--always-publish` review PR.
+   - The no-op `--verbose`/`--quiet` flags were removed.
+   - The Ollama docs in the workflow and stub were fixed.
+2. **README reconciled with the code**: defaults, flags, exit codes, Action inputs, the stem recipe, and a Development section.
+3. **Slow tests restored** under a `slow` marker; they were slow, not LLM-calling.
+4. **Release hygiene:**
+   - Bumped to 1.1.0.
+   - `optimize.yml` defaults to `spinwright==1.1.0`, and the stub pins `@v1.1.0`. `tests/test_release.py` keeps both equal to `__version__`.
+   - Added `.gitignore`.
+5. **Providers:**
+   - Added OpenRouter (`openrouter/<org>/<model>`, `OPENROUTER_API_KEY`).
+   - OpenAI requests now send `max_completion_tokens`; reasoning models (gpt-5*, o-series) rejected `max_tokens`.
+   - A truncated tool call now maps to `max_tokens` and is never executed.
+   - All four keys were verified live with a tool call.
+6. **`./.env` loading** at CLI startup, with a built-in parser that never overrides existing variables (§4.2).
+7. **Supervisor + worker refactor:**
+   - Two configurable roles, each on any provider.
+   - Delegation through `delegate_to_worker`.
+   - Advisory patch review (performance / complexity / memory) and harness review (with worker revision rounds).
+   - tracemalloc peak memory per call.
+   - Per-role token accounting.
+   - Workflow inputs `supervisor_model` / `worker_model`.
+
+### Before releasing 1.1.0
+
+1. **Mixed-provider smoke run.** Roles on different providers are covered by tests but not run live. Run `spinwright optimize ../spinwright-sf --extraction <stem> --worker-model ollama/glm-5.2`, or an `openrouter/...` worker.
+2. **Live `extract` with the harness review.** It has only been exercised with fakes. Run `spinwright extract ../spinwright-sf --test <nodeid>` and check the verdict in NOTES.md.
+3. **One Action run on a branch of static-frame.** Point the stub at the unreleased ref with `spinwright_install_spec: git+…@main` to confirm the new inputs and per-role output in CI.
+4. **Optional: a CI job for `pytest -m slow`** (ubuntu/3.14; no keys needed). Watch for wall-time flakiness.
+5. **Release:** tag `v1.1.0` and create the GitHub release; `ci.yml` publishes to PyPI. After that, the stub's `@v1.1.0` and the workflow's `spinwright==1.1.0` resolve.
+
+A throwaway key/tool-call checker (`check_keys.py`: one `echo` tool call per provider through `make_provider`) was used from the session scratchpad. Add it as `scripts/check_keys.py` if it's wanted before each release.
+
+### Prompt tuning (from the first live run)
+
+Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the supervisor, `_WORKER_SYSTEM_PROMPT_TEMPLATE` for the worker), `optimization/review.py` (both reviews) and `extraction/extract.py`. The main cost problem is worker over-benchmarking. Suggested changes, roughly in priority order:
+
+1. **Worker: one sanity check, no benchmarking.**
+   - Today the worker's prompt only says "sanity-check with run_python". Haiku read that as license to time and re-time variants: 22 rounds and ~531k input tokens in one delegation.
+   - State explicitly that the orchestrator measures performance. The worker should run exactly one setup → run → verify check after editing, and should not time code or compare variants.
+   - Consider giving the worker a dedicated `sanity_check` tool (the same check as `extract._sanity_check`) so it doesn't hand-write importlib snippets each time.
+2. **Worker: cap rounds per delegation.**
+   - Every conversation is capped by `max_extraction_turns` (100). A separate, smaller `budget.max_worker_turns` (e.g. 20) would bound runaway delegations.
+   - Also include the remaining-turns count in the delegation result so the supervisor can plan.
+3. **Supervisor: write complete instructions in the first delegation.**
+   - The run used 3 delegations to converge.
+   - Ask the supervisor to put the full code-level plan in the first task: exact function, the new algorithm, the edge cases to preserve (dtypes, empty inputs, ordering), and fallbacks. Follow-up delegations should then be reserved for fixing a specific diff problem.
+   - Ask it to state, in each task, the check the worker should run.
+4. **Supervisor: anticipate the review.**
+   - The reviewer flagged private-attribute coupling and an extra code path.
+   - Add to the supervisor's rules: prefer public or local data access, avoid adding a second code path unless the fallback is required for correctness, and keep the patch minimal for the gain.
+5. **Shrink the supervisor's context.**
+   - The supervisor reached ~33k input tokens per turn by turn 8, mostly from `read_source` output and full diffs.
+   - Return only diff stats plus changed hunks after the first delegation, and/or lower `_MAX_DELEGATION_DIFF_CHARS` (20,000).
+6. **Review: calibrate the verdicts.**
+   - Give the reviewer explicit anchors: `recommend` when the gain is ≥ threshold and holds across input scales, with no new private coupling or duplicated paths. `neutral` when it's a modest gain with modest complexity. `not_recommended` when there's a behavior risk, or when the complexity is out of proportion to the gain.
+   - Ask it to name the specific input sizes or call patterns where the gain might not hold.
+7. **Measure before and after.** Compare per-role tokens, delegations, worker rounds and review verdicts on the same 3–5 static-frame tests, ideally once next step 1 below (structured logging) lands.
 
 ### Suggested next steps
 
-1. ~~**Fix issues found while reconciling this SPEC.**~~ Done 2026-11-30:
-   - Harness names avoid pytest's default `test_*.py` / `*_test.py` patterns (`sw_` prefix / `_sw` suffix; §5).
-   - New source files created by the agent are included in the gated diff and commit, and deleted on reject (§7.2).
-   - `explored` records every attempted focus, accepted or not (§7.1).
-   - `run` exits 0 after publishing an `--always-publish` review PR; the unused `--verbose`/`--quiet` flags were removed (§11).
-   - `examples/github-action.yml` and `optimize.yml` now describe Ollama Cloud as the default (`OLLAMA_API_KEY` required) and show `ollama_host` for self-hosted servers.
-2. ~~**Reconcile README with the code.**~~ Done 2026-11-30: defaults (slow threshold, patches, extraction turns, wall-time repeats, budgets), `--always-publish`/`--runs-dir`/exit codes, Action inputs, the stem recipe, and the stale `OWNER` placeholder (also in the example stub).
-3. **Restore the LLM/integration tests** behind a pytest marker (e.g. `-m llm`, excluded by default) instead of commented-out code, so they can be run deliberately before releases.
-4. **Make model evaluation systematic** (M6 logging): per-turn JSONL logs, per-model token and cost accounting, retained profiler output, and a small script or `report` command that tabulates runs by model × test. This turns the `notes.txt` experiments into comparable data and informs the default model.
-5. **Reduce cost per run:** extraction reuse keyed on the test file's SHA, baseline caching, and counting extraction tokens against the budget.
-6. **Revisit loop defaults** once per-model data exists: `max_patches_proposed`, wall clock, and whether the wall-time fallback should use a stricter threshold.
-7. **Improve search quality:** line_profiler-driven depth-first descent (§18), then LLM candidate ranking with iteration over the top K candidates.
-8. ~~**Release hygiene.**~~ Done 2026-11-30: 1.0.0 was already on PyPI, but the `@main` workflow needs features added after it (`--always-publish`, `PUBLISH=`). Bumped to 1.1.0; the workflow's default install spec is pinned to `spinwright==1.1.0` (a test keeps it equal to `__version__`), and the example stub pins `uses: …@v1.1.0` with no git-URL install. Releasing 1.1.0 (tag `v1.1.0` + GitHub release, which triggers the PyPI publish) completes it.
+1. **Make model evaluation systematic** (M6 logging): per-turn JSONL logs; per-role and per-model token and cost accounting (OpenRouter returns `cost`; Anthropic and OpenAI need a price table); retained profiler output; and a `report` command tabulating runs by (supervisor, worker) × test. This is the basis for the prompt tuning above and for choosing default pairings.
+2. **Evaluate pairings on static-frame:** Opus+Haiku (default), Opus+`ollama/glm-5.2`, Sonnet+Haiku, and single-model Opus as a control. Revisit whether the reviews should ever gate (§16 Q6).
+3. **Reduce cost per run:**
+   - Extraction reuse keyed on the test file's SHA.
+   - Baseline caching.
+   - Counting extraction tokens (worker plus harness review) against the budget.
+   - A cheap model summarizing large tool outputs before they reach the supervisor (§18).
+4. **Revisit loop defaults** once there's per-model data: `max_patches_proposed`, wall clock, `max_worker_delegations`, and whether the wall-time fallback should use a stricter threshold.
+5. **Improve search quality:** line_profiler-driven depth-first descent (§18), then LLM candidate ranking with iteration over the top K candidates.

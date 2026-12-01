@@ -10,7 +10,21 @@ from spinwright import config
 
 def test_default_has_expected_models():
     cfg = config.default()
-    assert cfg.models.model == "claude-opus-4-7"
+    assert cfg.models.supervisor_spec == config.DEFAULT_SUPERVISOR_MODEL
+    assert cfg.models.worker_spec == config.DEFAULT_WORKER_MODEL
+    assert "opus" in cfg.models.supervisor_spec
+    assert "haiku" in cfg.models.worker_spec
+
+
+def test_model_shorthand_sets_both_roles_and_role_keys_win():
+    both = config.from_dict({"models": {"model": "openai/gpt-5-mini"}})
+    assert both.models.supervisor_spec == "openai/gpt-5-mini"
+    assert both.models.worker_spec == "openai/gpt-5-mini"
+    mixed = config.from_dict(
+        {"models": {"model": "openai/gpt-5-mini", "worker": "ollama/glm-5.2"}}
+    )
+    assert mixed.models.supervisor_spec == "openai/gpt-5-mini"
+    assert mixed.models.worker_spec == "ollama/glm-5.2"
 
 
 def test_default_modification_knobs_present():

@@ -39,6 +39,7 @@ def measure(
         stddev_seconds=payload["stddev_seconds"],
         iterations_per_repeat=payload["iterations_per_repeat"],
         repeats=payload["repeats"],
+        peak_memory_bytes=payload.get("peak_memory_bytes"),
     )
     verify = VerifyResult(
         passed=payload["verify_passed"],

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any, Callable
 
 from spinwright.llm.dispatch import ToolDefinition
 from spinwright.profiling import cprofile
@@ -179,7 +180,53 @@ def build_extraction_tools(
     ]
 
 
-def build_optimization_tools(
+_SUPERVISOR_READONLY_TOOLS = ("profile_cprofile", "read_source", "git_diff")
+
+
+def build_supervisor_tools(
+    *,
+    delegate: Callable[[dict], Any],
+    **worker_kwargs: Any,
+) -> list[ToolDefinition]:
+    """Tools for the optimization supervisor: read-only analysis
+    (``profile_cprofile``, ``read_source``, ``git_diff``) plus
+    ``delegate_to_worker``, whose handler (``delegate``) runs a worker
+    conversation. The supervisor cannot edit files or run code itself.
+    ``worker_kwargs`` are the ``build_worker_tools`` arguments."""
+    readonly = [
+        t
+        for t in build_worker_tools(**worker_kwargs)
+        if t.name in _SUPERVISOR_READONLY_TOOLS
+    ]
+    return [
+        *readonly,
+        ToolDefinition(
+            name="delegate_to_worker",
+            description=(
+                "Hand a concrete task to the worker model, which can read "
+                "source, profile, edit and write files, run Python snippets, "
+                "and revert changes. Give precise, self-contained "
+                "instructions (which file and function, what to change, how "
+                "to sanity-check). Returns the worker's summary, its stop "
+                "reason, and the resulting working-tree diff."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Self-contained instructions for the worker.",
+                    },
+                },
+                "required": ["task"],
+                "additionalProperties": False,
+            },
+            handler=delegate,
+        ),
+    ]
+
+
+def build_worker_tools(
     *,
     workspace_root: Path,
     repo_dir: Path,
@@ -187,12 +234,15 @@ def build_optimization_tools(
     extraction_path: Path,
     run_python_timeout: float = 30.0,
     profile_default_iterations: int = 1000,
+    diff_fn: Callable[[], str] | None = None,
 ) -> list[ToolDefinition]:
-    """Tools available during the single-shot optimization conversation.
+    """Tools for the optimization worker (which writes the patch).
 
     Wraps the read/edit subset of the extraction toolset plus profiling and
     git-revert. The extraction path is closed over so the LLM doesn't have to
-    pass it on every profile call.
+    pass it on every profile call. ``diff_fn`` backs the ``git_diff`` tool
+    (default: tracked changes only); the orchestrator passes one that also
+    includes newly created source files.
     """
 
     def _read_source(args: dict) -> dict:
@@ -253,7 +303,7 @@ def build_optimization_tools(
         }
 
     def _git_diff(args: dict) -> str:
-        return git.git_diff(repo_dir)
+        return diff_fn() if diff_fn is not None else git.git_diff(repo_dir)
 
     def _git_revert_path(args: dict) -> dict:
         result = git.git_revert_path(

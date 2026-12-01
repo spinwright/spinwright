@@ -57,6 +57,13 @@ def git_diff(repo_dir: Path, new_paths: Iterable[str] = ()) -> str:
     return _git(repo_dir, "diff", "HEAD")
 
 
+def git_forget_new(repo_dir: Path, new_paths: Iterable[str]) -> None:
+    """Drop intent-to-add index entries for ``new_paths`` (e.g. a new file the
+    agent created and later deleted), leaving the working tree alone."""
+    for rel in new_paths:
+        _git(repo_dir, "rm", "--cached", "-q", "--ignore-unmatch", "--", rel)
+
+
 def git_apply(repo_dir: Path, diff_text: str) -> bool:
     """Apply a unified diff (as produced by ``git_diff``) to the working tree
     via ``git apply`` reading from stdin. Returns True on success, False if the
@@ -104,8 +111,8 @@ def git_revert_all(repo_dir: Path, new_paths: Iterable[str] = ()) -> RevertResul
     changed = [line for line in raw.splitlines() if line]
     if changed:
         _git(repo_dir, "checkout", "HEAD", "--", ".")
+    git_forget_new(repo_dir, new_paths)
     for rel in new_paths:
-        _git(repo_dir, "rm", "--cached", "-q", "--ignore-unmatch", "--", rel)
         (repo_dir / rel).unlink(missing_ok=True)
     reverted = dict.fromkeys([*changed, *new_paths])
     return RevertResult(

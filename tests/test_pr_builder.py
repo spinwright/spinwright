@@ -150,7 +150,7 @@ def test_title_no_survivors(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     assert pr.title == "spinwright / test_foo / no improvements / claude-opus-4-7"
@@ -172,7 +172,7 @@ def test_review_attempt_published_when_no_survivors(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="anthropic/claude-opus-4-7",
+        models=("anthropic/claude-opus-4-7", "anthropic/claude-opus-4-7"),
         repo_dir=tmp_path,
         review_attempts=(attempt,),
     )
@@ -210,7 +210,7 @@ def test_review_attempt_measurements_show_attempt_before_after(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="anthropic/claude-opus-4-8",
+        models=("anthropic/claude-opus-4-8", "anthropic/claude-opus-4-8"),
         repo_dir=tmp_path,
         review_attempts=(attempt,),
     )
@@ -236,7 +236,7 @@ def test_review_attempt_ignored_when_a_survivor_exists(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="m",
+        models=("m", "m"),
         repo_dir=tmp_path,
         review_attempts=(rejected,),
     )
@@ -265,7 +265,7 @@ def test_title_single_survivor_uses_fixed_three_segment_form(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     assert pr.title == "spinwright / test_foo / -30% / claude-opus-4-7"
@@ -286,7 +286,7 @@ def test_title_multi_survivor_uses_total_delta(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     assert pr.title == "spinwright / test_foo / -50% / claude-opus-4-7"
@@ -304,7 +304,7 @@ def test_title_ends_with_short_model_name(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="ollama/kimi-k2.7-code",
+        models=("ollama/kimi-k2.7-code", "ollama/kimi-k2.7-code"),
         repo_dir=tmp_path,
     )
     assert pr.title == "spinwright / test_foo / -30% / kimi-k2.7-code"
@@ -332,7 +332,7 @@ def test_title_callgrind_delta_unitless(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     assert pr.title == "spinwright / test_foo / -40% / claude-opus-4-7"
@@ -359,7 +359,7 @@ def test_body_has_all_sections(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="run_20260529_120000",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     body = pr.body
@@ -408,7 +408,7 @@ def test_body_quotes_dropped_patches(tmp_path: Path):
         regression=reg,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     assert pr.accepted_count == 1
@@ -425,7 +425,7 @@ def test_body_no_survivors_section_is_compact(tmp_path: Path):
         regression=None,
         extraction=_meta(tmp_path),
         run_id="r1",
-        model="claude-opus-4-7",
+        models=("claude-opus-4-7", "claude-opus-4-7"),
         repo_dir=tmp_path,
     )
     assert "no improvements clearing the gate threshold" in pr.body
@@ -460,3 +460,50 @@ def test_format_delta_is_signed_bare_percent():
     assert builder._format_delta(0.30) == "-30%"
     assert builder._format_delta(-0.12) == "+12%"
     assert builder._format_delta(0.0) == "+0%"
+
+
+def test_body_shows_review_memory_and_both_models(tmp_path: Path):
+    """An accepted patch with a supervisor review renders the review section,
+    the peak-memory row, and names both models; the title shows both."""
+    from dataclasses import replace
+
+    from spinwright.optimization.review import PatchReview
+
+    it = _iteration(
+        accepted=True,
+        diff=_DIFF_ONE_FILE,
+        walltime_delta=0.25,
+        sha="aaa111bbb",
+    )
+    it.baseline_walltime = replace(it.baseline_walltime, peak_memory_bytes=4096)
+    it.candidate_walltime = replace(it.candidate_walltime, peak_memory_bytes=8192)
+    it.review = PatchReview(
+        verdict="not_recommended",
+        performance="Gain holds only for tiny inputs.",
+        complexity="Adds a cache with invalidation logic.",
+        memory="Doubles peak memory.",
+        summary="Not worth the added complexity.",
+    )
+    final_wt = replace(_wt(0.75), peak_memory_bytes=8192)
+    loop = _loop_result(it, final_wt=final_wt)
+    loop.baseline = replace(
+        loop.baseline, walltime=replace(loop.baseline.walltime, peak_memory_bytes=4096)
+    )
+    pr = builder.build_pr(
+        loop_result=loop,
+        regression=None,
+        extraction=_meta(tmp_path),
+        run_id="r1",
+        models=("anthropic/claude-opus-5-5", "anthropic/claude-haiku-5-5"),
+        repo_dir=tmp_path,
+    )
+    body = pr.body
+    assert "**Supervisor review (advisory):** ⚠️ not recommended" in body
+    assert "*Complexity:* Adds a cache with invalidation logic." in body
+    assert "Not worth the added complexity." in body
+    assert "| Peak memory per call (bytes) | 4,096 | 8,192 | +100.0% |" in body
+    assert (
+        "using supervisor anthropic/claude-opus-5-5 and worker "
+        "anthropic/claude-haiku-5-5" in body
+    )
+    assert pr.title.endswith("/ claude-opus-5-5+claude-haiku-5-5")

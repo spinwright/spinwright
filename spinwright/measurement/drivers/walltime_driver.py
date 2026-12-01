@@ -13,6 +13,7 @@ import os
 import statistics
 import sys
 import timeit
+import tracemalloc
 import traceback
 
 
@@ -44,6 +45,17 @@ def main() -> int:
     totals = timer.repeat(repeat=repeats, number=iterations_per_repeat)
     per_call = [t / iterations_per_repeat for t in totals]
 
+    # Peak memory allocated during one (warm) run(state) call, via
+    # tracemalloc. Measured outside the timing loop so tracing overhead
+    # doesn't affect the timings. NumPy reports its allocations to
+    # tracemalloc too.
+    tracemalloc.start()
+    try:
+        mod.run(state)
+        _, peak_memory_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
     verify_passed = True
     verify_error: str | None = None
     try:
@@ -58,6 +70,7 @@ def main() -> int:
         "stddev_seconds": statistics.stdev(per_call) if len(per_call) > 1 else 0.0,
         "iterations_per_repeat": iterations_per_repeat,
         "repeats": len(per_call),
+        "peak_memory_bytes": peak_memory_bytes,
         "verify_passed": verify_passed,
         "verify_error": verify_error,
     }

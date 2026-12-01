@@ -5,7 +5,8 @@
 # reusable workflow at <owner>/spinwright/.github/workflows/optimize.yml.
 # Spinwright owns the pipeline definition; you own the inputs and secrets.
 #
-# Required repository secrets (only the one(s) for your chosen model):
+# Required repository secrets (only the one(s) for your chosen models; the
+# supervisor and worker may use different providers):
 #   ANTHROPIC_API_KEY  — required if model is `anthropic/...` (or bare `claude-*`).
 #   OPENAI_API_KEY     — required if model is `openai/...` (or bare `gpt-*`/`o[1-9]-*`).
 #   OPENROUTER_API_KEY — required if model is `openrouter/<org>/<model>`.
@@ -43,8 +44,16 @@ on:
         description: "Comma-separated optional extras (e.g. 'dev,test')"
         required: false
         default: ""
+      supervisor_model:
+        description: "Supervisor model: analysis, delegation, reviews (e.g. anthropic/claude-opus-5-5). Blank = config default."
+        required: false
+        default: ""
+      worker_model:
+        description: "Worker model: writes code, runs tools (e.g. anthropic/claude-haiku-5-5, ollama/glm-5.2, openrouter/openai/gpt-5-mini). Blank = config default."
+        required: false
+        default: ""
       model:
-        description: "Model spec (e.g. anthropic/claude-opus-4-7, openai/gpt-4o, ollama/glm-5.2, openrouter/anthropic/claude-sonnet-4.6). Blank = config default."
+        description: "Optional: one model spec for BOTH roles (the two fields above take precedence)."
         required: false
         default: ""
       always_publish:
@@ -60,13 +69,15 @@ jobs:
       test_path:    ${{ inputs.test_path }}
       requirements: ${{ inputs.requirements }}
       extras:       ${{ inputs.extras }}
+      supervisor_model: ${{ inputs.supervisor_model }}
+      worker_model: ${{ inputs.worker_model }}
       model:        ${{ inputs.model }}
       always_publish: ${{ inputs.always_publish }}
       # Self-hosted Ollama endpoint; omit to use Ollama Cloud.
       # ollama_host: 'http://10.0.0.5:11434'
     secrets:
-      # Forward all four. Only the one matching your chosen model must be
-      # set as a repository secret. Ollama Cloud (the default for ollama/)
+      # Forward all four. Only the ones matching your chosen models must be
+      # set as repository secrets. Ollama Cloud (the default for ollama/)
       # needs OLLAMA_API_KEY; a self-hosted `ollama_host` needs none.
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
