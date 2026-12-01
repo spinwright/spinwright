@@ -622,7 +622,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 ### Where things stand
 
 - **Version 1.1.0, unreleased.** 1.0.0 was released to PyPI on 2026-06-18. 1.1.0 adds everything in "Done this session" below. The pipeline works end to end locally, and as a reusable GitHub Action against static-frame (verified with 1.0.0-era code; not yet re-run in CI with 1.1.0).
-- **Tests:** 284 passed, 1 skipped by default (`pytest`, ~40 s). There are also 14 `slow` tests (`pytest -m slow`, ~85 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
+- **Tests:** 288 passed, 1 skipped by default (`pytest`, ~40 s). There are also 15 `slow` tests (`pytest -m slow`, ~90 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
 - **Two model roles.** A supervisor (default `anthropic/claude-opus-5-5`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
 - **Single-shot by default:** `max_patches_proposed = 1` and a 15-minute wall clock, so a typical `run` is one focus → one delegated patch → one gate decision → one review.
 - **First live run with the two roles** (2026-11-30, `optimize` on `test_index_hierarchy_union` in `../spinwright-sf`, Opus supervisor + Haiku worker):
@@ -664,6 +664,24 @@ Designed at the outset but not built. Retained as direction, not commitment.
   - **Quality:** the brief run found the best candidate on `reduce_to_frame_a1` (−13.1%, though still below the gate). `pivot_core_a` looks like it has no 20% opportunity: all four attempts found the same ~7% idea.
   - **Tool use:** the supervisor used the tools sensibly. `profile_sampling` came early in both brief runs; `profile_lines` and `call_graph` were used for drill-down.
   - **Remaining cost:** the supervisor still opens with several rounds of `read_source` of the focus and its callees, even with the brief.
+- **Moving focus** (2026-12-01): automatic descent, the function source in the brief, and the `refocus` tool. Same two tests:
+
+  | Test | Version | Supervisor rounds | Supervisor tokens (in) | Worker tokens (in) | Delegations | Result |
+  |---|---|---|---|---|---|---|
+  | `reduce_to_frame_a1` | brief, no descent | 13 | 155k | 148k | 1 | −13.1% |
+  | | descent + refocus | 12 | 144k | 136k | 2 | −1.5% (peak memory −32%) |
+  | `pivot_core_a` | brief, no descent | 7 | 68k | 49k | 1 | −7.5% |
+  | | descent + refocus | 6 | **45k** | 153k | 1 | −9.1% |
+
+  - **Descent works as intended.**
+    - `Frame.pivot → pivot_core (96%) → pivot_records_items_to_frame (87%)` landed on the function every pivot attempt has patched.
+    - `to_frame` descended five levels to `Frame._axis_group_iloc_items`. The supervisor then immediately used `refocus` twice (`TypeBlocks.sort` → `TypeBlocks._extract`): exactly the drill-down the tool is for, at one round each.
+  - **Supervisor tokens** fell modestly (−7% and −34%).
+  - **Quality** on `reduce_to_frame_a1` varied (−13.1% → −1.5%, though memory −32%). With one sample per version this is within run-to-run variance; a single test can't rank versions.
+  - **New observation: worker `read_source` cost.** In the pivot run, one worker `read_source` returned a whole large class/module (~14k tokens), which every later worker round re-sent; that's 153k worker input over 10 rounds. Options:
+    - cap `read_source` output, or add a `read_lines(path, start, end)` tool;
+    - pass the brief (focus source) into each delegation so the worker needn't read it;
+    - tell the worker to read only the function it edits.
 - **Earlier model evaluation** (see `notes.txt`) used the single-model design: `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result was integrated (`test_type_blocks_group_d`). Results exist only in notes and PRs.
 
 ### Done this session (2026-11-30)
@@ -740,6 +758,7 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
    - The supervisor reached ~33k input tokens per turn by turn 8, mostly from `read_source` output and full diffs.
    - Return only diff stats plus changed hunks after the first delegation, and/or lower `_MAX_DELEGATION_DIFF_CHARS` (20,000).
 5a. ~~**Put the focus source in the brief.**~~ *Done 2026-12-01*, together with automatic descent and `refocus` (§7.2).
+5b. **Bound worker source reads.** Cap `read_source` output for the worker (or add a line-range read). Include the focus source from the brief in the delegation message. See the moving-focus results above.
 6. **Review: calibrate the verdicts.**
    - Give the reviewer explicit anchors: `recommend` when the gain is ≥ threshold and holds across input scales, with no new private coupling or duplicated paths. `neutral` when it's a modest gain with modest complexity. `not_recommended` when there's a behavior risk, or when the complexity is out of proportion to the gain.
    - Ask it to name the specific input sizes or call patterns where the gain might not hold.
