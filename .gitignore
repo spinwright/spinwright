@@ -1,0 +1,35 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Build / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local secrets (spinwright loads ./.env at startup)
+.env
+
+# Spinwright run output (default --runs-dir)
+spinwright-runs/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Claude Code local (per-user) settings
+.claude/settings.local.json
