@@ -187,7 +187,7 @@ def run_loop(
             )
             break
 
-        focus = _select_focus(
+        focus = select_focus(
             prof,
             repo_dir_resolved,
             explored,
@@ -221,6 +221,10 @@ def run_loop(
         # Mark the focus explored whatever the outcome, so an accepted focus
         # isn't re-selected on the next iteration.
         explored.append(focus.explored_key)
+        # Also the attempt's final focus (after automatic descent / supervisor
+        # refocus), so the next iteration doesn't pick it again either.
+        if result.focus is not None and result.focus.explored_key not in explored:
+            explored.append(result.focus.explored_key)
 
         if result.accepted:
             accepted_indices.append(i)
@@ -282,7 +286,7 @@ _FUNCNAME_BLACKLIST = {
 }
 
 
-def _select_focus(
+def select_focus(
     prof: cprofile.CProfileResult,
     repo_dir: Path,
     explored: list[str],
@@ -293,17 +297,15 @@ def _select_focus(
     explored yet. Skips Python-internal funcnames and the extraction harness
     itself (the LLM should optimize the *target package*, not the harness).
 
-    ``corpus_dir`` is the repo-relative path where extractions live; it's
-    used as a substring match so any nested layout under that root counts
-    as harness too (e.g. ``spinwright/runs/...``).
+    ``corpus_dir`` is the repo-relative path where extractions live; any file
+    under it (at any depth) counts as harness. The match is on repo-relative
+    path segments: a plain substring test would also reject every file when
+    the workspace itself sits under a directory whose name contains the
+    corpus name (e.g. ``~/src/spinwright-sf/repo/...``).
     """
     repo_str = str(repo_dir)
     explored_set = set(explored)
-    # Resolve corpus to an absolute prefix and a substring fragment; either
-    # match disqualifies the entry. (Absolute is for the normal case;
-    # substring is a defensive fallback for path-canonicalisation quirks.)
-    corpus_abs = str((repo_dir / corpus_dir).resolve())
-    corpus_substr = corpus_dir.strip("/").strip()
+    corpus_parts = Path(corpus_dir.strip("/")).parts
 
     ranked = sorted(prof.entries, key=lambda e: e.cumtime, reverse=True)
     for entry in ranked:
@@ -311,9 +313,8 @@ def _select_focus(
             continue
         if entry.funcname in _FUNCNAME_BLACKLIST:
             continue
-        if entry.filename.startswith(corpus_abs) or (
-            corpus_substr and corpus_substr in entry.filename
-        ):
+        rel_parts = Path(entry.filename[len(repo_str) :].lstrip("/")).parts
+        if corpus_parts and rel_parts[: len(corpus_parts)] == corpus_parts:
             # The extraction harness itself; not what we want to optimize.
             continue
         key = _explored_key(entry.filename, entry.lineno, entry.funcname)
@@ -404,3 +405,6 @@ def _failed_iteration(
         conversation=None,
         extraction_path=extraction_path,
     )
+
+
+_select_focus = select_focus  # backwards-compatible alias (tests)

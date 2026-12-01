@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from spinwright.llm.dispatch import ToolDefinition
-from spinwright.profiling import cprofile
+from spinwright.profiling import analysis, cprofile
 from spinwright.tools import edit, git, process, source
 
 
@@ -186,6 +186,7 @@ _SUPERVISOR_READONLY_TOOLS = ("profile_cprofile", "read_source", "git_diff")
 def build_supervisor_tools(
     *,
     delegate: Callable[[dict], Any],
+    refocus: Callable[[dict], Any] | None = None,
     **worker_kwargs: Any,
 ) -> list[ToolDefinition]:
     """Tools for the optimization supervisor: read-only analysis
@@ -198,8 +199,46 @@ def build_supervisor_tools(
         for t in build_worker_tools(**worker_kwargs)
         if t.name in _SUPERVISOR_READONLY_TOOLS
     ]
+    refocus_tools = (
+        [
+            ToolDefinition(
+                name="refocus",
+                description=(
+                    "Make another function the attempt's focus and get its full "
+                    "analysis in one call: call graph (callers/callees), hottest "
+                    "lines, and source. Use it when the real work is elsewhere "
+                    "(e.g. a caller invoking the focus in a loop, or a callee "
+                    "doing most of its work); one refocus replaces several "
+                    "separate read_source / profile_lines / call_graph calls."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "qualname": {
+                            "type": "string",
+                            "description": (
+                                "Dotted name (pkg.mod.Class.method) or a cProfile "
+                                "location 'path/to/file.py:LINE:funcname'."
+                            ),
+                        },
+                    },
+                    "required": ["qualname"],
+                    "additionalProperties": False,
+                },
+                handler=refocus,
+            )
+        ]
+        if refocus is not None
+        else []
+    )
     return [
         *readonly,
+        *refocus_tools,
+        *_build_analysis_tools(
+            venv_python=worker_kwargs["venv_python"],
+            extraction_path=worker_kwargs["extraction_path"],
+            repo_dir=worker_kwargs["repo_dir"],
+        ),
         ToolDefinition(
             name="delegate_to_worker",
             description=(
@@ -222,6 +261,100 @@ def build_supervisor_tools(
                 "additionalProperties": False,
             },
             handler=delegate,
+        ),
+    ]
+
+
+def _build_analysis_tools(
+    *, venv_python: Path, extraction_path: Path, repo_dir: Path
+) -> list[ToolDefinition]:
+    """Supervisor-only analysis beyond cProfile (``profiling.analysis``)."""
+
+    def _profile_lines(args: dict) -> dict:
+        return analysis.line_profile(
+            venv_python,
+            extraction_path,
+            args["qualname"],
+            cwd=repo_dir,
+            iterations=int(args.get("iterations", 50)),
+        )
+
+    def _call_graph(args: dict) -> dict:
+        return analysis.call_graph(
+            venv_python, extraction_path, args["qualname"], cwd=repo_dir
+        )
+
+    def _profile_sampling(args: dict) -> dict:
+        seconds = min(max(float(args.get("seconds", 2.0)), 0.5), 10.0)
+        return analysis.sampling_profile(
+            venv_python, extraction_path, cwd=repo_dir, seconds=seconds
+        )
+
+    qualname_schema = {
+        "type": "string",
+        "description": (
+            "Dotted name, e.g. pkg.mod.func or pkg.mod.Class.method; or a "
+            "cProfile location 'path/to/file.py:LINE:funcname'."
+        ),
+    }
+    return [
+        ToolDefinition(
+            name="profile_lines",
+            description=(
+                "Line-profile ONE function while run() executes: per-line "
+                "hits, time, and % of the function's time (top lines only). "
+                "Use it to find which loop or statement inside a hot function "
+                "dominates."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "qualname": qualname_schema,
+                    "iterations": {
+                        "type": "integer",
+                        "description": "run() calls to profile (default 50).",
+                    },
+                },
+                "required": ["qualname"],
+                "additionalProperties": False,
+            },
+            handler=_profile_lines,
+        ),
+        ToolDefinition(
+            name="call_graph",
+            description=(
+                "Callers and callees of ONE function (cProfile): who calls it "
+                "and how often, and where its time goes (including NumPy/C "
+                "callees). Use it to find a fix higher up the call chain, e.g. "
+                "a caller invoking it in a loop that could batch."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {"qualname": qualname_schema},
+                "required": ["qualname"],
+                "additionalProperties": False,
+            },
+            handler=_call_graph,
+        ),
+        ToolDefinition(
+            name="profile_sampling",
+            description=(
+                "Sampling profile (pyinstrument) of run() as a wall-time call "
+                "tree. Low overhead, so it's more accurate than cProfile for "
+                "code made of many small calls, and it attributes C/NumPy "
+                "time to the Python line that called it."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "seconds": {
+                        "type": "number",
+                        "description": "Sampling duration, 0.5-10 (default 2).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            handler=_profile_sampling,
         ),
     ]
 
@@ -305,6 +438,10 @@ def build_worker_tools(
     def _git_diff(args: dict) -> str:
         return diff_fn() if diff_fn is not None else git.git_diff(repo_dir)
 
+    def _sanity_check(args: dict) -> dict:
+        ok, err = process.sanity_check(venv_python, extraction_path, cwd=repo_dir)
+        return {"passed": ok, "error": err}
+
     def _git_revert_path(args: dict) -> dict:
         result = git.git_revert_path(
             workspace_root=workspace_root,
@@ -318,6 +455,21 @@ def build_worker_tools(
         return asdict(result)
 
     return [
+        ToolDefinition(
+            name="sanity_check",
+            description=(
+                "Import the extraction harness and run setup() → run(state) → "
+                "verify(state) once against the current working tree. Returns "
+                "{passed, error}. This is the check to run after editing; it "
+                "does not time anything (the orchestrator measures performance)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            handler=_sanity_check,
+        ),
         ToolDefinition(
             name="profile_cprofile",
             description=(

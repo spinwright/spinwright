@@ -1,0 +1,274 @@
+"""Supervisor analysis tools: line profiler, call graph, sampling profiler,
+the focus brief, and lazy installation of the profilers."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from spinwright.optimization.optimize import FocusHint
+from spinwright.profiling import analysis, brief
+from spinwright.repo import venv as venv_mod
+from spinwright.tools import registry
+
+PY = Path(sys.executable)
+
+_PKG = """
+def slow_sum(xs):
+    total = 0
+    for x in xs:
+        total += x * x
+    return total
+
+
+def outer(n):
+    out = 0
+    for i in range(n):
+        out += slow_sum(range(200))
+    return out
+
+
+class Acc:
+    def compute(self, n):
+        acc = []
+        for i in range(n):
+            acc.append(i % 7)
+        return sum(acc)
+"""
+
+_HARNESS = """
+from toypkg import outer, Acc
+
+def setup():
+    return {"n": 20}
+
+def run(state):
+    state["out"] = outer(state["n"]) + Acc().compute(2000)
+
+def verify(state):
+    assert state["out"] > 0
+"""
+
+
+@pytest.fixture
+def toy(tmp_path: Path) -> tuple[Path, Path]:
+    pkg = tmp_path / "toypkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(textwrap.dedent(_PKG).lstrip("\n"))
+    harness = tmp_path / "harness.py"
+    harness.write_text(textwrap.dedent(_HARNESS).lstrip("\n"))
+    return tmp_path, harness
+
+
+def _line_of(path: Path, text: str) -> int:
+    for i, line in enumerate(path.read_text().splitlines(), start=1):
+        if text in line:
+            return i
+    raise AssertionError(text)
+
+
+def test_line_profile_ranks_the_loop_body(toy):
+    repo, harness = toy
+    r = analysis.line_profile(PY, harness, "toypkg.slow_sum", cwd=repo)
+    assert "error" not in r, r
+    top = max(r["lines"], key=lambda ln: ln["percent"])
+    assert top["source"].strip() in {"total += x * x", "for x in xs:"}
+    assert r["file"] == "toypkg/__init__.py"  # short path, relative to repo
+    assert all(ln["hits"] > 0 for ln in r["lines"])
+
+
+def test_line_profile_by_location_finds_a_method(toy):
+    """A cProfile location works where a guessed qualname would not
+    (methods); this is what the focus brief uses."""
+    repo, harness = toy
+    src = repo / "toypkg" / "__init__.py"
+    lineno = _line_of(src, "def compute")
+    target = f"{src}:{lineno}:compute"
+    r = analysis.line_profile(PY, harness, target, cwd=repo)
+    assert "error" not in r, r
+    assert any("acc.append" in ln["source"] for ln in r["lines"])
+
+
+def test_line_profile_errors_are_returned(toy):
+    repo, harness = toy
+    assert (
+        "could not resolve"
+        in analysis.line_profile(PY, harness, "toypkg.nope", cwd=repo)["error"]
+    )
+    assert (
+        "not a Python function"
+        in analysis.line_profile(PY, harness, "toypkg.Acc", cwd=repo)["error"]
+    )
+
+
+def test_call_graph_reports_callers_and_callees(toy):
+    repo, harness = toy
+    g = analysis.call_graph(PY, harness, "toypkg.outer", cwd=repo)
+    assert "error" not in g, g
+    assert g["function"].startswith("outer (toypkg/__init__.py:")
+    assert g["callers"][0]["function"].startswith("run (harness.py:")
+    assert g["callees"][0]["function"].startswith("slow_sum (toypkg/__init__.py:")
+    assert g["callees"][0]["calls"] == 20 * g["iterations"]
+
+
+def test_sampling_profile_tree_mentions_hot_function(toy):
+    repo, harness = toy
+    r = analysis.sampling_profile(PY, harness, cwd=repo, seconds=0.5)
+    assert "error" not in r, r
+    assert r["run_calls"] > 0
+    assert "slow_sum" in r["tree"]
+
+
+def _outer_focus(repo: Path) -> FocusHint:
+    src = repo / "toypkg" / "__init__.py"
+    return FocusHint(
+        funcname="outer",
+        filename=str(src),
+        lineno=_line_of(src, "def outer"),
+        qualname="toypkg.wrong_guess",  # ignored: analysis uses the location
+    )
+
+
+def test_focus_descends_into_dominant_in_repo_callee(toy):
+    """outer spends ~all its time in slow_sum, so the focus moves there; the
+    brief carries the chain, slow_sum's call graph, hot lines and source."""
+    repo, harness = toy
+    a = brief.analyze_focus(PY, harness, brief.location(_outer_focus(repo)), cwd=repo)
+    assert a.focus is not None
+    assert a.focus.funcname == "slow_sum"
+    assert a.focus.qualname == "toypkg.slow_sum"
+    assert a.focus.explored_key == brief.location(a.focus)
+    assert a.chain[0] == "outer" and a.chain[1].startswith("slow_sum (")
+    assert "Focus descended" in a.text and "outer → slow_sum" in a.text
+    assert "Hottest lines of slow_sum" in a.text
+    assert "total += x * x" in a.text
+    assert "```python\ndef slow_sum(xs):" in a.text  # source included
+    assert len(a.text) <= brief.BRIEF_MAX_CHARS + 30
+
+
+def test_focus_no_descent_when_disabled(toy):
+    repo, harness = toy
+    a = brief.analyze_focus(
+        PY, harness, brief.location(_outer_focus(repo)), cwd=repo, descend=False
+    )
+    assert a.focus.funcname == "outer" and a.chain == ["outer"]
+    assert "Focus descended" not in a.text
+    assert "Callees (by cumtime):" in a.text and "slow_sum" in a.text
+    assert "out += slow_sum(range(200))" in a.text
+
+
+def test_focus_no_descent_without_dominant_in_repo_callee(toy):
+    """Acc.compute's time is its own loop plus builtins (list.append), not
+    an in-repo callee, so the focus stays; the qualname is exact."""
+    repo, harness = toy
+    a = brief.analyze_focus(PY, harness, "toypkg.Acc.compute", cwd=repo)
+    assert a.chain == ["Acc.compute"]
+    assert a.focus.qualname == "toypkg.Acc.compute"
+    assert "acc.append" in a.text
+
+
+def test_focus_brief_is_none_when_analysis_fails(toy):
+    repo, harness = toy
+    focus = FocusHint(funcname="ghost", filename="/nowhere.py", lineno=1)
+    assert brief.build_focus_brief(PY, harness, focus, cwd=repo) is None
+
+
+def test_only_the_supervisor_gets_analysis_tools(toy):
+    repo, harness = toy
+    kwargs = dict(
+        workspace_root=repo, repo_dir=repo, venv_python=PY, extraction_path=harness
+    )
+    sup = {
+        t.name
+        for t in registry.build_supervisor_tools(delegate=dict, refocus=dict, **kwargs)
+    }
+    wrk = {t.name for t in registry.build_worker_tools(**kwargs)}
+    new = {"profile_lines", "call_graph", "profile_sampling"}
+    assert new <= sup
+    assert not (new & wrk)
+    assert "delegate_to_worker" in sup and "refocus" in sup
+    assert "edit_file" not in sup
+
+
+def test_ensure_packages_is_noop_when_importable(monkeypatch):
+    venv_mod._ensured.clear()
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(venv_mod.subprocess, "run", fake_run)
+    assert venv_mod.ensure_packages(Path("/v/python"), ("line_profiler",)) is None
+    assert len(calls) == 1 and calls[0][1] == "-c"  # import probe only
+    # Cached: no second probe.
+    assert venv_mod.ensure_packages(Path("/v/python"), ("line_profiler",)) is None
+    assert len(calls) == 1
+
+
+def test_ensure_packages_reports_pip_failure(monkeypatch):
+    venv_mod._ensured.clear()
+
+    def fake_run(cmd, **kw):
+        if "sys.prefix" in " ".join(cmd):  # venv check passes
+            return subprocess.CompletedProcess(cmd, 0, "True\n", "")
+        rc = 1  # import probe fails, then pip fails
+        return subprocess.CompletedProcess(cmd, rc, "", "No matching distribution")
+
+    monkeypatch.setattr(venv_mod.subprocess, "run", fake_run)
+    err = venv_mod.ensure_packages(Path("/v/python"), ("pyinstrument",))
+    assert err and "pyinstrument==5.1.4" in err and "No matching" in err
+    venv_mod._ensured.clear()
+
+
+@pytest.mark.parametrize("no_focus", [False, True])
+def test_optimize_cli_picks_focus_unless_disabled(monkeypatch, tmp_path, no_focus):
+    from spinwright.cli import optimize as cli_optimize
+    from spinwright.llm.factory import ModelRoles
+
+    sentinel = FocusHint(funcname="f", filename="x.py", lineno=1)
+    seen = {}
+    monkeypatch.setattr(
+        cli_optimize, "_resolve_workspace", lambda _: SimpleNamespace(root=tmp_path)
+    )
+    monkeypatch.setattr(cli_optimize, "resolve_extraction", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(
+        cli_optimize,
+        "build_roles",
+        lambda *a, **k: ModelRoles.same(object(), "m"),
+    )
+    monkeypatch.setattr(cli_optimize, "_pick_focus", lambda *a: sentinel)
+    monkeypatch.setattr(
+        cli_optimize.opt_mod,
+        "optimize_once",
+        lambda **kw: seen.update(kw) or SimpleNamespace(accepted=False),
+    )
+    monkeypatch.setattr(cli_optimize, "_report", lambda r: None)
+    args = argparse.Namespace(
+        workspace=str(tmp_path), extraction="x", config=None, no_focus=no_focus
+    )
+    cli_optimize.run(args)
+    assert seen["focus_hint"] is (None if no_focus else sentinel)
+
+
+def test_ensure_packages_never_installs_outside_a_venv(monkeypatch):
+    venv_mod._ensured.clear()
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if "sys.prefix" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, "False\n", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")  # import fails
+
+    monkeypatch.setattr(venv_mod.subprocess, "run", fake_run)
+    err = venv_mod.ensure_packages(Path("/usr/bin/python3"), ("line_profiler",))
+    assert err and "not a virtual environment" in err
+    assert not any("pip" in c for c in calls)
+    venv_mod._ensured.clear()

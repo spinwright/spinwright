@@ -141,8 +141,9 @@ the sanity check is rolled back. The review is advisory: a harness that passes
 the sanity check is committed either way, with the final verdict and feedback
 in `NOTES.md`.
 
-Every conversation (any role) is capped at `budget.max_extraction_turns`
-(default 100).
+Every conversation is capped at `budget.max_extraction_turns` (default
+100), except delegated optimization-worker conversations, which get
+`budget.max_worker_turns` (default 20).
 
 ### `measure` — benchmark an extracted harness
 
@@ -161,8 +162,15 @@ the next step on success.
 
 ### `optimize` — one round of LLM optimization
 
-Measures the baseline, then runs the supervisor. It profiles and reads
-source (read-only), decides on ONE optimization, and hands the implementation
+Picks a focus (the hottest in-repo function, as `run` does; `--no-focus`
+skips this) and measures the baseline. If one in-repo callee dominates the
+focus (≥ 70% of its time), the focus moves down to it, repeatedly, so thin
+wrappers are skipped. It then computes a short **focus brief**: the descent
+chain, the final function's callers/callees, hottest lines and source. Then
+it runs the supervisor, which starts from the brief and can dig deeper with
+read-only analysis tools: cProfile, `profile_lines` (line_profiler),
+`call_graph`, `profile_sampling` (pyinstrument), and `refocus` to move the
+focus elsewhere with one call. It decides on ONE optimization, and hands the implementation
 to the worker with `delegate_to_worker`. The worker edits files (existing or
 new modules) and sanity-checks, and the supervisor inspects the returned diff,
 delegating fixes if needed (at most `budget.max_worker_delegations`, default
@@ -270,6 +278,7 @@ walltime_repeats = 3
 max_patches_proposed = 1     # optimization iterations per `run`
 max_extraction_turns = 100   # turn cap per LLM conversation (any role)
 max_worker_delegations = 4   # delegate_to_worker calls per attempt
+max_worker_turns = 20        # model rounds per delegated worker conversation
 max_extraction_revisions = 1 # worker revisions after the supervisor's harness review
 max_wall_clock_minutes = 15
 tokens_per_run = 2_000_000

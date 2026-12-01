@@ -218,6 +218,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extraction name; see `spinwright measure --help` for accepted forms.",
     )
     p_optimize.add_argument("--config", default=None, help="Path to spinwright.toml.")
+    p_optimize.add_argument(
+        "--no-focus",
+        action="store_true",
+        help=(
+            "Don't pre-select a focus function (by default the hottest "
+            "in-repo function from one cProfile pass, as `run` does, plus an "
+            "orchestrator-computed call graph / line profile of it)."
+        ),
+    )
     add_model_args(p_optimize)
 
     return parser

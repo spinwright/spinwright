@@ -51,6 +51,7 @@ class BudgetConfig:
     max_wall_clock_minutes: int = 15
     max_extraction_turns: int = 100  # turn cap per conversation (any role)
     max_worker_delegations: int = 4  # delegate_to_worker calls per attempt
+    max_worker_turns: int = 20  # model rounds per delegated worker conversation
     max_extraction_revisions: int = 1  # worker revisions after supervisor review
 
 

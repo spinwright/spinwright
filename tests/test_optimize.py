@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import copy
 import subprocess
 import sys
@@ -466,13 +468,19 @@ def test_slowing_edit_rejected_and_reverted(tmp_path: Path):
 @pytest.mark.slow
 def test_delegation_cap_and_new_file_in_patch(tmp_path: Path):
     """With max_worker_delegations=1, a second delegate_to_worker call returns
-    an error without running the worker. A new module the worker writes shows
-    up in the diff and is deleted when the attempt is rejected."""
+    an error without running the worker. With max_worker_turns=1 the worker
+    stops after one round and the supervisor gets a round-limit warning. A new
+    module the worker writes shows up in the diff and is deleted when the
+    attempt is rejected."""
     ws, ext_path = _make_workspace(tmp_path)
     cfg = cfg_mod.from_dict(
         {
             "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
-            "budget": {"max_extraction_turns": 6, "max_worker_delegations": 1},
+            "budget": {
+                "max_extraction_turns": 6,
+                "max_worker_delegations": 1,
+                "max_worker_turns": 1,
+            },
         }
     )
     helper = ws.repo_dir / "target_pkg" / "_helper.py"
@@ -484,7 +492,7 @@ def test_delegation_cap_and_new_file_in_patch(tmp_path: Path):
             {"path": str(helper), "content": "def helper():\n    return 1\n"},
             tool_id="w1",
         ),
-        text_turn("added _helper.py"),
+        # (worker round limit reached here; no worker end turn)
         tool_turn("delegate_to_worker", {"task": "one more"}, tool_id="d2"),
         text_turn("done"),
         *review_turns("neutral"),
@@ -496,9 +504,16 @@ def test_delegation_cap_and_new_file_in_patch(tmp_path: Path):
         models=ModelRoles.same(client, "claude-test"),
     )
     assert len(result.worker_conversations) == 1
-    # The supervisor's turn after the second delegate call saw the cap error.
-    tool_results = str(client.messages.calls[4]["messages"][-1])
-    assert "delegation limit reached" in tool_results
+    assert result.worker_conversations[0].stop_reason == "max_turns"
+    # The supervisor saw the round-limit warning with the first delegation's
+    # result, then the cap error after the second delegate call.
+    first_result = json.loads(
+        client.messages.calls[2]["messages"][-1]["content"][0]["content"]
+    )
+    assert first_result["rounds_used"] == 1
+    assert "round limit" in first_result["warning"]
+    cap_result = str(client.messages.calls[3]["messages"][-1])
+    assert "delegation limit reached" in cap_result
     assert "diff --git a/target_pkg/_helper.py b/target_pkg/_helper.py" in result.diff
     assert not result.accepted  # no speedup
     assert result.review is not None and result.review.verdict == "neutral"
@@ -510,4 +525,35 @@ def test_delegation_cap_and_new_file_in_patch(tmp_path: Path):
         check=True,
     ).stdout
     assert "_helper.py" not in status
+    assert not client.messages.responses
+
+
+@pytest.mark.slow
+def test_supervisor_refocus_becomes_the_attempt_focus(tmp_path: Path):
+    """refocus returns the full analysis of the new target and the attempt
+    records it as its final focus, with the path that led there."""
+    ws, ext_path = _make_workspace(tmp_path)
+    client = FakeClient()
+    client.messages.queue(
+        tool_turn("refocus", {"qualname": "target_pkg.sum_squares"}, tool_id="r1"),
+        text_turn("no change worth making"),
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=_cfg(),
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    analysis = json.loads(
+        client.messages.calls[1]["messages"][-1]["content"][0]["content"]
+    )
+    assert analysis["focus"] == "target_pkg.sum_squares"
+    assert "Call graph for sum_squares" in analysis["analysis"]
+    # (Hot lines and source need line_profiler in the target venv; this
+    # fake venv is a bare interpreter symlink, so test_profiling_tools covers
+    # those parts.)
+    assert result.focus is not None
+    assert result.focus.qualname == "target_pkg.sum_squares"
+    assert result.focus_chain == ["sum_squares (refocus)"]
+    assert not result.accepted  # no edits
     assert not client.messages.responses

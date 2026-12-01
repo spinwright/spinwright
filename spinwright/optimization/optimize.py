@@ -13,6 +13,7 @@ from spinwright.measurement import walltime
 from spinwright.measurement.runner import DriverError
 from spinwright.measurement.types import CallgrindResult, VerifyResult, WalltimeResult
 from spinwright.optimization import review as review_mod
+from spinwright.profiling import brief as brief_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
 from spinwright.repo.workspace import Workspace
@@ -66,6 +67,11 @@ class OptimizationResult:
     # Advisory supervisor review; set whenever a candidate was measured and
     # verify() passed (accepted or below threshold).
     review: review_mod.PatchReview | None = None
+    # Final focus of the attempt (after automatic descent and any supervisor
+    # refocus) and the path that led there, e.g. ["to_frame",
+    # "_prepare_items (88% of its caller's time)"].
+    focus: FocusHint | None = None
+    focus_chain: list[str] = field(default_factory=list)
 
 
 def optimize_once(
@@ -141,9 +147,18 @@ def optimize_once(
         profile_default_iterations=config.measurement.walltime_repeats * 200,
         diff_fn=new_files.diff,
     )
-    worker_tools = registry.build_worker_tools(**worker_kwargs)
+    # Profiling is the supervisor's job; the worker implements and checks.
+    worker_tools = [
+        t
+        for t in registry.build_worker_tools(**worker_kwargs)
+        if t.name != "profile_cprofile"
+    ]
     worker_conversations: list[ConversationResult] = []
+    # Labels of the focus path: the orchestrator's pick, any automatic
+    # descent, and any supervisor refocus (the last entry is the final focus).
+    focus_chain: list[str] = []
     max_delegations = config.budget.max_worker_delegations
+    max_worker_turns = config.budget.max_worker_turns
 
     def _delegate(args: dict) -> dict:
         """``delegate_to_worker`` handler: run one worker conversation."""
@@ -157,27 +172,51 @@ def optimize_once(
         conv = run_conversation(
             models.worker.provider,
             model=models.worker.model_id,
-            system=_build_worker_system_prompt(tools=worker_tools),
+            system=_build_worker_system_prompt(
+                tools=worker_tools, max_worker_turns=max_worker_turns
+            ),
             initial_user_message=_build_worker_message(
                 extraction_path=extraction_path,
                 focus_hint=focus_hint,
                 task=args["task"],
             ),
             tools=worker_tools,
-            max_turns=max_turns,
+            max_turns=max_worker_turns,
             on_progress=lambda msg: emit(f"  worker: {msg}"),
         )
         worker_conversations.append(conv)
-        return {
+        result = {
             "worker_summary": conv.final_text,
             "stop_reason": conv.stop_reason,
-            "turns": len(conv.turns),
+            "rounds_used": _model_rounds(conv),
+            "round_limit": max_worker_turns,
             "diff": _truncate(new_files.diff(), _MAX_DELEGATION_DIFF_CHARS),
             "delegations_remaining": max_delegations - len(worker_conversations),
         }
+        if conv.stop_reason == "max_turns":
+            result["warning"] = (
+                "The worker hit its round limit before finishing; the diff may "
+                "be incomplete or unchecked. Narrow the task if you delegate again."
+            )
+        return result
+
+    def _refocus(args: dict) -> dict:
+        """``refocus`` handler: full analysis of a new target, which becomes
+        the attempt's focus (for the worker's tasks and the record)."""
+        nonlocal focus_hint
+        target = args["qualname"]
+        emit(f"supervisor refocusing on {target}…")
+        fa = brief_mod.analyze_focus(
+            venv_python, extraction_path, target, cwd=ws.repo_dir, descend=False
+        )
+        if fa.focus is None:
+            return {"error": f"could not analyze {target!r} (not called by run()?)"}
+        focus_hint = fa.focus
+        focus_chain.append(f"{fa.chain[0]} (refocus)")
+        return {"focus": fa.focus.qualname or fa.focus.funcname, "analysis": fa.text}
 
     supervisor_tools = registry.build_supervisor_tools(
-        delegate=_delegate, **worker_kwargs
+        delegate=_delegate, refocus=_refocus, **worker_kwargs
     )
     system_prompt = _build_system_prompt(
         threshold=threshold,
@@ -185,13 +224,32 @@ def optimize_once(
         focus_hint=focus_hint,
         tools=supervisor_tools,
         max_delegations=max_delegations,
+        max_worker_turns=max_worker_turns,
     )
+    focus_brief = None
+    if focus_hint is not None:
+        emit("analyzing the focus (call graph, descent, line profile)…")
+        fa = brief_mod.analyze_focus(
+            venv_python,
+            extraction_path,
+            brief_mod.location(focus_hint),
+            cwd=ws.repo_dir,
+        )
+        if fa.focus is None:
+            emit("focus analysis unavailable; continuing without the brief")
+        else:
+            focus_brief = fa.text
+            focus_chain.extend(fa.chain)
+            if len(fa.chain) > 1:
+                emit("focus descended: " + " → ".join(fa.chain))
+            focus_hint = fa.focus
     user_message = _build_user_message(
         extraction_path=extraction_path,
         baseline_wt=baseline_wt,
         baseline_cg=baseline_cg,
         callgrind_disabled_reason=callgrind_disabled_reason,
         focus_hint=focus_hint,
+        focus_brief=focus_brief,
     )
     emit(
         f"running supervisor {models.supervisor.spec} with worker "
@@ -258,6 +316,8 @@ def optimize_once(
             rejection_reason=f"conversation ended ({conversation.stop_reason}) without applying any edits",
             conversation=conversation,
             worker_conversations=worker_conversations,
+            focus=focus_hint,
+            focus_chain=focus_chain,
             extraction_path=extraction_path,
         )
 
@@ -297,6 +357,8 @@ def optimize_once(
             rejection_reason="candidate measurement crashed — likely broken edit",
             conversation=conversation,
             worker_conversations=worker_conversations,
+            focus=focus_hint,
+            focus_chain=focus_chain,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
         )
@@ -325,6 +387,8 @@ def optimize_once(
             rejection_reason="candidate verify() failed",
             conversation=conversation,
             worker_conversations=worker_conversations,
+            focus=focus_hint,
+            focus_chain=focus_chain,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
         )
@@ -356,6 +420,8 @@ def optimize_once(
             rejection_reason=reason,
             conversation=conversation,
             worker_conversations=worker_conversations,
+            focus=focus_hint,
+            focus_chain=focus_chain,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
             review=patch_review,
@@ -387,6 +453,8 @@ def optimize_once(
         rejection_reason=None,
         conversation=conversation,
         worker_conversations=worker_conversations,
+        focus=focus_hint,
+        focus_chain=focus_chain,
         extraction_path=extraction_path,
         review=patch_review,
     )
@@ -482,6 +550,11 @@ def _diff_paths(repo_dir: Path, diff: str) -> list[Path]:
 _MAX_DELEGATION_DIFF_CHARS = 20_000
 
 
+def _model_rounds(conv: ConversationResult) -> int:
+    """Number of model responses (assistant turns) in a conversation."""
+    return sum(1 for t in conv.turns if t.role == "assistant")
+
+
 def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -537,11 +610,35 @@ patch must reduce it by at least {threshold:.0%} without breaking verify().
 (gain vs. added complexity and memory), so prefer clear, maintainable changes.
 
 You analyze; a worker model implements. You cannot edit files or run code
-yourself. Use `delegate_to_worker` (at most {max_delegations} times) with
-precise, self-contained instructions: which file and function, exactly what
-to change, and how to sanity-check it. Each call returns the worker's summary
-and the resulting diff; inspect it, and delegate fixes (or a full revert) if
-needed.
+yourself. Use `delegate_to_worker` (at most {max_delegations} times; each
+worker gets at most {max_worker_turns} model rounds). Each call returns the
+worker's summary and the resulting diff; inspect it.
+
+Make the FIRST delegation complete, so it is usually the only one:
+- Name the exact file(s) and function(s) to change.
+- Specify the new algorithm or code concretely (sketch the code if it helps),
+  not just the goal.
+- List the edge cases the change must preserve (dtypes, empty inputs,
+  ordering, mutation, error behavior) and any fallback that's required for
+  correctness.
+- Tell the worker to run `sanity_check` once after editing, and not to time
+  or benchmark anything: the orchestrator measures performance.
+Use further delegations only to fix a specific problem you see in the
+returned diff (or to revert), with equally concrete instructions.
+
+Analysis: start from the orchestrator's focus analysis in the first message.
+If one in-repo callee dominated the profiled function, the focus has already
+been moved down to it (the descent chain is shown); the analysis includes the
+final focus's call graph, hottest lines, and source, so you usually don't
+need to re-read it. To move the focus yourself, e.g. back up the chain to a
+caller where a batched or cached fix belongs, or to a different hot callee,
+call `refocus` (one call returns the full analysis of the new target). For
+narrower detail use `profile_lines` (line hot spots in a function),
+`call_graph` (callers/callees), and `profile_sampling` when the code is many
+small calls or NumPy/C-heavy (cProfile's overhead distorts both). Don't re-profile repeatedly to benchmark
+candidate patches: the orchestrator measures the final diff precisely. Profile
+only to locate work, and keep tool calls few, since each round re-sends the
+whole conversation.
 
 Tools available (each tool's full JSON Schema is sent alongside this prompt):
 {tools_section}
@@ -554,6 +651,10 @@ Rules for the patch:
   `verify` signatures.
 - Do not weaken or change `verify()`. If the edit makes verify fail, you
   need a different edit, not a different verify.
+- Keep the patch minimal for the gain. Prefer public or local data access
+  over reaching into other objects' private attributes, and avoid adding a
+  second code path unless a fallback is needed for correctness. The reviewer
+  will weigh these costs against the speedup.
 - One round: end the turn once the worker's diff is the patch you want, OR
   after deciding no improvement is available (then say so explicitly, and
   have the worker revert all changes first if it made any).
@@ -569,6 +670,9 @@ then end your turn with a short summary of exactly what you changed (files,
 functions) and the result of your sanity check. If the task can't be done as
 specified, say why instead of improvising a different change.
 
+You have at most {max_worker_turns} model rounds, so work efficiently: read
+only the source you need, make the edit, check it, and stop.
+
 Tools available (each tool's full JSON Schema is sent alongside this prompt):
 {tools_section}
 
@@ -576,15 +680,23 @@ Rules:
 - Pure-Python edits only. No new C extensions, no Cython, no Rust.
 - Do not modify the extraction harness or the test's public API.
 - Do not weaken or change `verify()`.
-- Sanity-check with run_python before ending the turn: import the extraction
-  via importlib.util and call setup(), run(state), verify(state). If it
-  fails, fix it or revert your change before ending the turn.
+- Do NOT time, benchmark, or profile your change, and do not try alternative
+  variants to compare speed. The orchestrator measures performance after you
+  finish; your job is a correct implementation of the task.
+- After editing, call `sanity_check` once. If it fails, fix the problem and
+  call it again; if you can't fix it, revert your change (git_revert_path or
+  git_revert_all) before ending the turn.
+- Use `run_python` only to check a specific behavior you're unsure about
+  (e.g. an edge case named in the task), not for timing.
 """
 
 
-def _build_worker_system_prompt(*, tools: list[ToolDefinition]) -> str:
+def _build_worker_system_prompt(
+    *, tools: list[ToolDefinition], max_worker_turns: int = 20
+) -> str:
     return _WORKER_SYSTEM_PROMPT_TEMPLATE.format(
-        tools_section=_format_tools_section(tools)
+        tools_section=_format_tools_section(tools),
+        max_worker_turns=max_worker_turns,
     )
 
 
@@ -608,6 +720,7 @@ def _build_system_prompt(
     focus_hint: FocusHint | None,
     tools: list[ToolDefinition],
     max_delegations: int = 4,
+    max_worker_turns: int = 20,
 ) -> str:
     label = _metric_label(primary_metric)
     note = (
@@ -623,6 +736,7 @@ def _build_system_prompt(
         callgrind_note=note,
         tools_section=_format_tools_section(tools),
         max_delegations=max_delegations,
+        max_worker_turns=max_worker_turns,
     )
     if focus_hint is not None:
         base += (
@@ -652,6 +766,7 @@ def _build_user_message(
     baseline_cg: CallgrindResult | None,
     callgrind_disabled_reason: str | None,
     focus_hint: FocusHint | None = None,
+    focus_brief: str | None = None,
 ) -> str:
     lines = [
         f"Extraction to optimize: `{extraction_path}`",
@@ -686,11 +801,16 @@ def _build_user_message(
             lines.append(
                 f"- cumtime:     {focus_hint.cumtime_seconds * 1e6:.2f} us (cumulative across iterations)"
             )
+    if focus_brief:
+        lines.extend(
+            ["", "Analysis of the focus (orchestrator-computed):", focus_brief]
+        )
     lines.extend(
         [
             "",
-            "Start by reading the focus function (use `read_source` with its "
-            "qualname, or `profile_cprofile` if you want to see the full ranking). "
+            "Start from the focus analysis above (if any) and read the focus "
+            "function's source; use the profiling tools only for detail you "
+            "still need. "
             "Decide on ONE optimization, delegate its implementation to the "
             "worker, check the returned diff, and end the turn.",
         ]

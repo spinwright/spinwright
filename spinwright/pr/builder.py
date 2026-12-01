@@ -513,6 +513,11 @@ def _bottleneck_section(
     lines.append("")
     lines.append(f"**Summary:** {summary}")
     lines.append("")
+    if it.focus is not None:
+        label = it.focus.qualname or it.focus.funcname
+        path = f" (via {' → '.join(it.focus_chain)})" if len(it.focus_chain) > 1 else ""
+        lines.append(f"**Focus:** `{label}`{path}")
+        lines.append("")
     lines.append(f"**Local impact:** {primary_text} on {it.gate_metric}")
     if it.relative_walltime_improvement is not None:
         lines.append(f"  - walltime: {it.relative_walltime_improvement:+.1%}")

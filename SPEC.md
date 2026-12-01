@@ -104,7 +104,9 @@ spinwright/
 │   └── publish.py         # local / github_action publish; review-attempt commit
 ├── profiling/
 │   ├── cprofile.py        # cProfile wrapper + structured summary
-│   └── drivers/
+│   ├── analysis.py        # line_profile / call_graph / sampling_profile (supervisor tools)
+│   ├── brief.py           # orchestrator-computed focus brief
+│   └── drivers/           # run in the target venv; _sw_common.py shared helpers
 ├── repo/
 │   ├── workspace.py       # workspace create/reuse, git branch, commit identity
 │   └── venv.py            # venv creation + installs
@@ -124,7 +126,7 @@ spinwright/
   2. **Optimization** (`optimization/optimize.py`) — given a focus function, the supervisor analyzes and calls `delegate_to_worker`; each call runs a separate worker conversation that edits and sanity-checks (§7.2).
   3. **Patch review** (`optimization/review.py`) — the supervisor judges a measured patch (§7.6).
 - Tool results are sent back to the model as JSON (`json.dumps(indent=2)`), unsummarized. Tool exceptions are returned to the model as `is_error` results rather than aborting.
-- Per-conversation turn cap is `budget.max_extraction_turns` (default 100) for every conversation (any role); `max_tokens` per response is 8192.
+- Per-conversation turn cap is `budget.max_extraction_turns` (default 100), except delegated optimization-worker conversations, which are capped at `budget.max_worker_turns` (default 20) model rounds; `max_tokens` per response is 8192.
 - Budgets (tokens, wall clock, iterations) are checked by the loop **between** optimization iterations; an in-flight conversation is not interrupted.
 
 ### 4.2 Model Selection
@@ -280,14 +282,18 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
 ### 7.1 Loop State
 
 - `baseline` wall time and Callgrind result for the original HEAD (for reporting).
-- `iterations`: per-iteration records (focus, supervisor conversation, worker conversations, diff, measurements incl. peak memory, improvement, accepted/rejected reason, commit SHA, advisory review).
-- `explored`: list of `"{filename}:{lineno}:{funcname}"` keys. Every attempted focus is added, accepted or rejected, so no function is selected twice in a run.
+- `iterations`: per-iteration records (final focus and focus chain, supervisor conversation, worker conversations, diff, measurements incl. peak memory, improvement, accepted/rejected reason, commit SHA, advisory review).
+- `explored`: list of `"{filename}:{lineno}:{funcname}"` keys. Every attempted focus is added, accepted or rejected, so no function is selected twice in a run. Both the picked focus and the attempt's final focus (after descent or refocus) are added.
 - Token spend (total and per role) and wall-clock spend.
 
 ### 7.2 One Iteration
 
 1. Run cProfile on the harness (200 iterations) and select the **focus**: the top-cumtime entry whose file is inside the repo, not in the corpus dir, not a `<module>`/`<lambda>`/comprehension/genexpr frame, and not in `explored`. No candidate → stop (`no_remaining_bottlenecks`).
-2. `optimize_once`: measure the current baseline (wall time + Callgrind + peak memory), then start the **supervisor** conversation with the harness path, baseline numbers, and a `FocusHint` for the chosen function. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. Each `delegate_to_worker(task)` call runs a separate **worker** conversation (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, sanity-check with `run_python`), and returns `{worker_summary, stop_reason, turns, diff, delegations_remaining}` to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
+2. `optimize_once`: measure the current baseline (wall time + Callgrind + peak memory). With a focus, run the **focus analysis** (`brief.analyze_focus`):
+   - **Automatic descent.** Ranking by cumulative time tends to pick thin wrappers. While one *in-repo* callee accounts for ≥ 70% (`DESCEND_SHARE`) of the current function's cumulative time, the focus moves to that callee, up to 6 levels (`MAX_DESCENT`). Example: `to_frame → _prepare_items (88%) → __iter__ → _axis_group_loc_items → _axis_group_iloc_items`, which stops where 89% of the time is one `blocks.sort(...)` line.
+   - **Brief** for the final function: the descent chain, call graph (top 5 callers/callees), hottest lines (top 8), and source (≤ 4,000 chars). It's addressed by cProfile `file:line:func` location and carries the exact `module.Class.method` qualname; ≤ 8,000 chars; omitted on failure.
+
+   The final focus replaces the picked one for the rest of the attempt. Then start the **supervisor** conversation with the harness path, baseline numbers, the `FocusHint` and the brief. During the conversation the supervisor can move the focus itself with `refocus(qualname)` (§8.2), e.g. back up the chain to a caller where a batched fix belongs. The prompt says to start from the brief, use the analysis tools only for missing detail, and not to re-profile to benchmark candidate patches. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. The supervisor prompt asks for a complete first delegation (exact files/functions, the concrete new code or algorithm, edge cases and required fallbacks, and "run `sanity_check` once, don't benchmark"), reserving later delegations for fixing a specific diff problem, and asks for minimal patches that avoid private-attribute coupling and extra code paths. Each `delegate_to_worker(task)` call runs a separate **worker** conversation (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, call `sanity_check` once after editing, never time/benchmark/profile, `run_python` only for specific behavior checks; at most `budget.max_worker_turns` rounds, default 20), and returns `{worker_summary, stop_reason, rounds_used, round_limit, diff, delegations_remaining}` (+ a `warning` if the worker hit its round limit) to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
 3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Every new path seen during the attempt is tracked, since intent-to-add files no longer list as untracked; ones deleted again are dropped from the index. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
 4. Measure the candidate. Verify failure, crash or uncomputable improvement → reject, `git checkout` all tracked changes, and delete the new files.
 5. If the candidate was measured and `verify` passed, the supervisor writes an advisory **patch review** (§7.6) before the gate decision is applied (so `read_source` still sees the patched code).
@@ -308,7 +314,7 @@ Checked before each iteration (a non-positive limit disables that check):
 
 ### 7.4 Single-Pass Command
 
-`spinwright optimize` runs exactly one `optimize_once` without a focus hint, loop, regression check or PR. Exit 0 iff the patch was accepted. Useful for iterating on prompts and models.
+`spinwright optimize` runs exactly one `optimize_once`, without the loop, regression check or PR. Like an iteration of `run`, it first picks a focus (one cProfile pass + `loop.select_focus`), so it also gets the focus brief; `--no-focus` skips both. Exit 0 iff the patch was accepted. Useful for iterating on prompts and models.
 
 ### 7.5 Suite Regression Check
 
@@ -341,10 +347,22 @@ Tools are bound per conversation in `tools/registry.py` (review tools in `optimi
 
 ### 8.2 Optimization Conversations
 
-The **worker** (`build_worker_tools`) gets the full set below. The **supervisor** (`build_supervisor_tools`) gets only the read-only `profile_cprofile`, `read_source`, `git_diff`, plus `delegate_to_worker(task)` (§7.2); it cannot edit files or run code. For both, `git_diff` includes new source files (the orchestrator's new-file tracker, §7.2).
+`build_worker_tools` builds the full set below. The optimization **worker** gets all of it except `profile_cprofile` (profiling is the supervisor's job). The **supervisor** (`build_supervisor_tools`) gets the read-only `profile_cprofile`, `read_source`, `git_diff`, the analysis tools below, and `delegate_to_worker(task)` (§7.2); it cannot edit files or run code.
+
+Supervisor-only analysis tools (`profiling/analysis.py`; drivers in `profiling/drivers/`, run in the target venv; output compact: paths shortened to repo-relative / `site-packages`-relative, floats rounded, lists capped; failures return `{error}`):
 
 | Tool | Parameters | Purpose |
 |---|---|---|
+| `refocus` | `qualname` (dotted name or `file:LINE:func`) | Make that function the attempt's focus and return its full analysis (call graph, hottest lines, source; no automatic descent) in one call. It replaces several separate tool rounds when the work is elsewhere. |
+| `profile_lines` | `qualname` (dotted name or `file:LINE:func`), `iterations?` (50) | line_profiler on one function while `run()` executes: per-line hits, time, % of the function (top 40 lines, source order) |
+| `call_graph` | `qualname` (same forms) | cProfile callers (top 10 by calls) and callees (top 10 by cumtime, incl. NumPy/C) of one function |
+| `profile_sampling` | `seconds?` (2; clamped 0.5–10) | pyinstrument wall-time call tree of `run()` (text, ≤ 6,000 chars); low overhead, attributes C time to the calling line |
+
+`file:LINE:func` targets are resolved by finding the loaded function object whose code starts there (works for methods and nested functions, unlike the loop's best-effort qualname guess). `line_profiler==5.1.0` and `pyinstrument==5.1.4` are installed into the target venv by `prep`. For older workspaces, `venv.ensure_packages` pip-installs them on first use, cached per process, and only when the target interpreter is a virtual environment; it never installs into a system Python. For both, `git_diff` includes new source files (the orchestrator's new-file tracker, §7.2).
+
+| Tool | Parameters | Purpose |
+|---|---|---|
+| `sanity_check` | — | Run the harness's setup → run → verify once against the working tree (`process.sanity_check`, also used after extraction); returns `{passed, error}`. No timing. |
 | `profile_cprofile` | `iterations?` (default `walltime_repeats × 200`), `include_external?` (false), `exclude_paths?`, `sort_by?` (`tottime`/`cumtime`/`tottime_per_call`/`cumtime_per_call`; default `cumtime`), `limit?` (25) | Profile the harness; structured entries |
 | `read_source` | `qualname` | As above |
 | `edit_file` | `path`, `old_string`, `new_string` | As above |
@@ -392,6 +410,7 @@ max_patches_proposed = 1       # optimization iterations; <= 0 disables
 max_wall_clock_minutes = 15    # <= 0 disables
 max_extraction_turns = 100     # per-conversation turn cap (every conversation, any role)
 max_worker_delegations = 4     # delegate_to_worker calls per optimization attempt
+max_worker_turns = 20          # model rounds per delegated worker conversation
 max_extraction_revisions = 1   # worker revisions after a "revise" harness review
 
 [models]
@@ -450,7 +469,7 @@ spinwright prep <repo> [-w PATH] [--ref REF] [--extras A,B] [-r FILE]... [--conf
 spinwright candidates <ws> [--test-path P]... [--json | --nodeids] [--limit 50] [--config F]
 spinwright extract <ws> --test NODEID [MODEL FLAGS] [--config F]
 spinwright measure <ws> --extraction NAME [--repeats K] [--json] [--config F]
-spinwright optimize <ws> --extraction NAME [MODEL FLAGS] [--config F]
+spinwright optimize <ws> --extraction NAME [--no-focus] [MODEL FLAGS] [--config F]
 spinwright run <ws> --extraction NAME [MODEL FLAGS] [--config F]
                [--skip-regression] [--test-path P]... [--no-pr] [--always-publish]
                [--runs-dir ./spinwright-runs]
@@ -583,7 +602,7 @@ Progress is logged to stderr. Raw profiler and callgrind outputs are written to 
 
 Designed at the outset but not built. Retained as direction, not commitment.
 
-- **Depth-first descent.** Use `line_profiler` on the focus function; if the hottest line calls into the target package, descend (push a focus stack); if plain Python, propose a patch; else pop. Needs `profile_line`, and possibly `profile_pyinstrument` and a Callgrind call-graph tool (`profile_callgrind_graph`).
+- **Depth-first descent.** Use `line_profiler` on the focus function; if the hottest line calls into the target package, descend (push a focus stack); if plain Python, propose a patch; else pop. *The analysis pieces now exist as supervisor tools (`profile_lines`, `call_graph`, `profile_sampling`, §8.2), so the supervisor can descend on its own; an orchestrator-driven focus stack is still not built.* Still deferred: a Callgrind call-graph tool (`profile_callgrind_graph`) for deterministic, C-inclusive costs on Linux, and allocation hotspots (tracemalloc top sites).
 - **LLM candidate ranking.** Pass eligible tests (name, docstring, source) to the LLM to rank likely-hot candidates; iterate through the top K (`test_selection.top_k_candidates`) until one yields an accepted patch.
 - **LLM eligibility pass.** Second-pass check for issues AST can't judge (randomness in helpers, borderline setUp methods); also extend AST rules to follow helpers and cover `pathlib`/`os`/`shutil` I/O.
 - **Extraction reuse.** Skip re-extraction when `<sanitized_id>.py` exists and the recorded source SHA (per test file, not repo HEAD) matches.
@@ -603,7 +622,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 ### Where things stand
 
 - **Version 1.1.0, unreleased.** 1.0.0 was released to PyPI on 2026-06-18. 1.1.0 adds everything in "Done this session" below. The pipeline works end to end locally, and as a reusable GitHub Action against static-frame (verified with 1.0.0-era code; not yet re-run in CI with 1.1.0).
-- **Tests:** 269 passed, 1 skipped by default (`pytest`, ~35 s). There are also 14 `slow` tests (`pytest -m slow`, ~70 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
+- **Tests:** 284 passed, 1 skipped by default (`pytest`, ~40 s). There are also 14 `slow` tests (`pytest -m slow`, ~85 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
 - **Two model roles.** A supervisor (default `anthropic/claude-opus-5-5`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
 - **Single-shot by default:** `max_patches_proposed = 1` and a 15-minute wall clock, so a typical `run` is one focus → one delegated patch → one gate decision → one review.
 - **First live run with the two roles** (2026-11-30, `optimize` on `test_index_hierarchy_union` in `../spinwright-sf`, Opus supervisor + Haiku worker):
@@ -611,7 +630,40 @@ Designed at the outset but not built. Retained as direction, not commitment.
   - **Review:** `recommend`. It correctly flagged ~70 added lines, a fallback branch, and reliance on private `_indices`/`_indexers`.
   - **Delegations:** 3 of 4 used.
   - **Tokens:** supervisor ~165k in / ~7k out, including the review. Worker ~737k in / ~38k out. The first worker conversation alone ran 22 rounds and used ~531k input tokens, mostly repeated `run_python` benchmarking.
-  - **Where to find it:** the commit `ae72f13` sits on the workspace's `spinwright/prep` branch (scratch).
+  - **Where to find it:** the commit `ae72f13` is kept on branch `sw-live-run-1` in `../spinwright-sf/repo` (scratch).
+- **Second live run after prompt tuning** (2026-12-01; same test, same starting code; see "Prompt tuning" below):
+  - **Accepted:** −24.2% (3.88 → 2.94 ms). Peak memory +21% (1.80 → 2.19 MB). Review `recommend`.
+  - **Delegations:** 1 (was 3). Worker rounds: 6 in total (was 40).
+  - **Tokens:** worker ~76k in / ~6k out (was ~737k / ~38k, about −90%). Supervisor about unchanged, ~168k in incl. review.
+  - **Caveats:** the supervisor chose a different, less aggressive batching than in run 1, so the gain was smaller and memory rose more. With one sample per prompt version, this could be run-to-run variance rather than an effect of the prompts. The review recommended a patch that raised memory 21%, which supports calibrating its verdicts.
+  - **Where to find it:** commit `2120d53` on `spinwright/prep`.
+- **Three more live runs with the tuned prompts** (2026-12-01, Opus supervisor + Haiku worker; each test extracted live, which also exercised the harness review):
+
+  | Test | Harness review | Outcome | Patch review | Supervisor tokens (in) | Worker tokens (in) | Delegations |
+  |---|---|---|---|---|---|---|
+  | `test_pivot_core_a` | approve | rejected, −6.4% | neutral | 61k | 36k | 1 |
+  | `test_frame_group_c` | approve | **accepted, −59.3%**, memory flat (commit `cf92497`) | recommend | 145k | 43k | 1 |
+  | `test_reduce_to_frame_a1` | approve | rejected, −4.3%, memory +10% | not_recommended | **673k** | 54k | 4 |
+
+  - **Worker cost** is now consistently low (36–54k input tokens).
+  - **Review verdicts** look well calibrated on these: neutral for a small gain, not_recommended when memory and complexity outweighed the gain. The accepted patch was a clean NumPy radix-sort trick, and the review explained exactly why it's correct.
+  - **Not yet exercised live:** the harness revision path; all three harnesses were approved first time.
+  - **New cost driver: supervisor exploration.** In run 3 the supervisor spent 10 opening rounds on `profile_cprofile` and `read_source`. It then re-profiled after each of 4 delegations as a stand-in benchmark: 21 rounds in all, with the whole context re-sent each round. This motivated the analysis toolkit and focus brief (below).
+- **Broader analysis toolkit** (2026-12-01): supervisor-only `profile_lines` (line_profiler), `call_graph` (cProfile callers/callees) and `profile_sampling` (pyinstrument), plus an orchestrator-computed **focus brief** (call graph + hottest lines) in the supervisor's first message. `optimize` now picks a focus like `run` does (§7.2, §7.4, §8.2). This also fixed a pre-existing focus-selection bug: `select_focus` rejected every file when the workspace path contained the corpus name (e.g. `~/src/spinwright-sf/`), so `run` would have stopped with `no_remaining_bottlenecks` there. Re-runs on the two rejected tests:
+
+  | Test | Version | Supervisor rounds | Supervisor tokens (in) | Worker tokens (in) | Delegations | Result |
+  |---|---|---|---|---|---|---|
+  | `reduce_to_frame_a1` | cProfile only | 21 | 673k | 54k | 4 | −4.3% |
+  | | new tools, no brief (bug) | 12 | 212k | 105k | 1 | −1.5% |
+  | | new tools + brief | 13 | 155k | 148k | 1 | −13.1% |
+  | `pivot_core_a` | cProfile only | 6 | 61k | 36k | 1 | −6.4% |
+  | | new tools, no brief (bug) | 6 | 59k | 59k | 1 | −8.4% |
+  | | new tools + brief | 7 | 68k | 49k | 1 | −7.5% |
+
+  - **Cost:** on the expensive case, total tokens fell from 727k to ~303k (−58%) and supervisor tokens from 673k to 155k, with one delegation instead of four. Most of that came from the "don't re-profile to benchmark" guidance and the tools themselves. The brief added a further cut, mainly through smaller context per round.
+  - **Quality:** the brief run found the best candidate on `reduce_to_frame_a1` (−13.1%, though still below the gate). `pivot_core_a` looks like it has no 20% opportunity: all four attempts found the same ~7% idea.
+  - **Tool use:** the supervisor used the tools sensibly. `profile_sampling` came early in both brief runs; `profile_lines` and `call_graph` were used for drill-down.
+  - **Remaining cost:** the supervisor still opens with several rounds of `read_source` of the focus and its callees, even with the brief.
 - **Earlier model evaluation** (see `notes.txt`) used the single-model design: `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result was integrated (`test_type_blocks_group_d`). Results exist only in notes and PRs.
 
 ### Done this session (2026-11-30)
@@ -642,6 +694,19 @@ Designed at the outset but not built. Retained as direction, not commitment.
    - tracemalloc peak memory per call.
    - Per-role token accounting.
    - Workflow inputs `supervisor_model` / `worker_model`.
+8. **Broader analysis toolkit:**
+   - Supervisor-only line profiler, call graph and sampling profiler tools.
+   - Orchestrator focus brief.
+   - Focus selection in `optimize`.
+   - Lazy profiler install.
+   - Fix for the corpus-name bug in focus selection.
+   - Prompt guidance against benchmarking by profiling.
+9. **Moving focus:**
+   - Automatic descent into a dominant in-repo callee (≥ 70%, up to 6 levels).
+   - The function's source in the brief.
+   - A supervisor `refocus` tool.
+   - The final focus and chain recorded on each attempt, in `explored`, in the CLI output and in the PR (`**Focus:**` line).
+   - `ensure_packages` never installs into a non-venv interpreter.
 
 ### Before releasing 1.1.0
 
@@ -655,29 +720,31 @@ A throwaway key/tool-call checker (`check_keys.py`: one `echo` tool call per pro
 
 ### Prompt tuning (from the first live run)
 
-Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the supervisor, `_WORKER_SYSTEM_PROMPT_TEMPLATE` for the worker), `optimization/review.py` (both reviews) and `extraction/extract.py`. The main cost problem is worker over-benchmarking. Suggested changes, roughly in priority order:
+Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the supervisor, `_WORKER_SYSTEM_PROMPT_TEMPLATE` for the worker), `optimization/review.py` (both reviews) and `extraction/extract.py`. The main cost problem was worker over-benchmarking. Items 1–4 were done on 2026-12-01 and cut worker tokens ~90% in the second live run (above). Items 5–7 remain.
 
-1. **Worker: one sanity check, no benchmarking.**
+1. ~~**Worker: one sanity check, no benchmarking.**~~ *Done:* the worker prompt forbids timing/benchmarking/profiling; there's a `sanity_check` tool (`process.sanity_check`, shared with extraction); and `profile_cprofile` was removed from the worker's tool set.
    - Today the worker's prompt only says "sanity-check with run_python". Haiku read that as license to time and re-time variants: 22 rounds and ~531k input tokens in one delegation.
    - State explicitly that the orchestrator measures performance. The worker should run exactly one setup → run → verify check after editing, and should not time code or compare variants.
    - Consider giving the worker a dedicated `sanity_check` tool (the same check as `extract._sanity_check`) so it doesn't hand-write importlib snippets each time.
-2. **Worker: cap rounds per delegation.**
+2. ~~**Worker: cap rounds per delegation.**~~ *Done:* `budget.max_worker_turns = 20`; each delegation result reports `rounds_used` / `round_limit`, plus a warning if the limit was hit.
    - Every conversation is capped by `max_extraction_turns` (100). A separate, smaller `budget.max_worker_turns` (e.g. 20) would bound runaway delegations.
    - Also include the remaining-turns count in the delegation result so the supervisor can plan.
-3. **Supervisor: write complete instructions in the first delegation.**
+3. ~~**Supervisor: write complete instructions in the first delegation.**~~ *Done* (1 delegation in run 2, vs 3).
    - The run used 3 delegations to converge.
    - Ask the supervisor to put the full code-level plan in the first task: exact function, the new algorithm, the edge cases to preserve (dtypes, empty inputs, ordering), and fallbacks. Follow-up delegations should then be reserved for fixing a specific diff problem.
    - Ask it to state, in each task, the check the worker should run.
-4. **Supervisor: anticipate the review.**
+4. ~~**Supervisor: anticipate the review.**~~ *Done* (minimal patches, public/local data access, no extra code paths without need).
    - The reviewer flagged private-attribute coupling and an extra code path.
    - Add to the supervisor's rules: prefer public or local data access, avoid adding a second code path unless the fallback is required for correctness, and keep the patch minimal for the gain.
 5. **Shrink the supervisor's context.**
    - The supervisor reached ~33k input tokens per turn by turn 8, mostly from `read_source` output and full diffs.
    - Return only diff stats plus changed hunks after the first delegation, and/or lower `_MAX_DELEGATION_DIFF_CHARS` (20,000).
+5a. ~~**Put the focus source in the brief.**~~ *Done 2026-12-01*, together with automatic descent and `refocus` (§7.2).
 6. **Review: calibrate the verdicts.**
    - Give the reviewer explicit anchors: `recommend` when the gain is ≥ threshold and holds across input scales, with no new private coupling or duplicated paths. `neutral` when it's a modest gain with modest complexity. `not_recommended` when there's a behavior risk, or when the complexity is out of proportion to the gain.
    - Ask it to name the specific input sizes or call patterns where the gain might not hold.
-7. **Measure before and after.** Compare per-role tokens, delegations, worker rounds and review verdicts on the same 3–5 static-frame tests, ideally once next step 1 below (structured logging) lands.
+   - Run 2's `recommend` despite +21% peak memory suggests giving memory an explicit weight, e.g. a memory increase proportionally larger than the speedup ⇒ at most `neutral`.
+7. **Measure over more samples.** Two runs on one test show the cost effect but can't separate prompt effects on patch quality from run-to-run variance. Compare per-role tokens, delegations, worker rounds, gain, memory and review verdicts on 3–5 static-frame tests, ideally once next step 1 below (structured logging) lands. Also watch whether the supervisor, which can't benchmark, now profiles the patched code itself to estimate the gain (it profiled twice after delegating in run 2); that's useful, but adds supervisor tokens.
 
 ### Suggested next steps
 

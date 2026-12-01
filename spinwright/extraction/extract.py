@@ -286,25 +286,9 @@ def _failure(nodeid: str, reason: str) -> ExtractionResult:
 
 def _sanity_check(ws: Workspace, extraction_path: Path) -> tuple[bool, str | None]:
     """Run setup → run → verify once inside the target venv, return (ok, err)."""
-    code = (
-        "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('_sw_extraction', {str(extraction_path)!r})\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
-        "state = mod.setup()\n"
-        "mod.run(state)\n"
-        "mod.verify(state)\n"
-        "print('SANITY_OK')\n"
+    return process.sanity_check(
+        venv_mod.python_executable(ws), extraction_path, cwd=ws.repo_dir
     )
-    result = process.run_python(
-        venv_mod.python_executable(ws),
-        code,
-        cwd=ws.repo_dir,
-    )
-    if result.returncode == 0 and "SANITY_OK" in result.stdout:
-        return True, None
-    err = result.stderr.strip() or result.stdout.strip() or f"rc={result.returncode}"
-    return False, err
 
 
 def _write_notes(

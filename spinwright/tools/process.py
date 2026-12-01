@@ -51,3 +51,32 @@ def run_python(
         stderr=proc.stderr,
         timed_out=False,
     )
+
+
+def sanity_check(
+    venv_python: Path,
+    extraction_path: Path,
+    *,
+    cwd: Path,
+    timeout_seconds: float = 30.0,
+) -> tuple[bool, str | None]:
+    """Run a harness's setup → run → verify once in the target venv.
+
+    Returns ``(ok, error)``; ``error`` is the stderr/stdout tail on failure.
+    Used after extraction and as the optimization worker's ``sanity_check``
+    tool."""
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('_sw_extraction', {str(extraction_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "state = mod.setup()\n"
+        "mod.run(state)\n"
+        "mod.verify(state)\n"
+        "print('SANITY_OK')\n"
+    )
+    result = run_python(venv_python, code, cwd=cwd, timeout_seconds=timeout_seconds)
+    if result.returncode == 0 and "SANITY_OK" in result.stdout:
+        return True, None
+    err = result.stderr.strip() or result.stdout.strip() or f"rc={result.returncode}"
+    return False, err[-4000:]

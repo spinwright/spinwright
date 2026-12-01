@@ -10,7 +10,11 @@ from spinwright.cli._extraction_arg import resolve_extraction
 from spinwright.cli._models import build_roles
 from spinwright.llm import factory as factory_mod
 from spinwright.llm.providers.base import Provider
+from spinwright.measurement.runner import DriverError
+from spinwright.optimization import loop as loop_mod
 from spinwright.optimization import optimize as opt_mod
+from spinwright.profiling import cprofile
+from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
 
 
@@ -28,6 +32,11 @@ def _resolve_workspace(workspace_arg: str) -> workspace_mod.Workspace:
 # Extraction resolution moved to cli._extraction_arg (shared with measure/run).
 
 
+def _rounds(conv) -> int:
+    """Model responses (assistant turns) in a conversation."""
+    return sum(1 for t in conv.turns if t.role == "assistant")
+
+
 def _report(result: opt_mod.OptimizationResult) -> None:
     bw = result.baseline_walltime
     cw = result.candidate_walltime
@@ -40,6 +49,10 @@ def _report(result: opt_mod.OptimizationResult) -> None:
         print(f"Optimization REJECTED for {Path(result.nodeid_or_extraction).name}")
         print(f"  reason: {result.rejection_reason}")
 
+    if result.focus is not None:
+        print(f"  focus: {result.focus.qualname or result.focus.funcname}")
+        if len(result.focus_chain) > 1:
+            print(f"    path: {' → '.join(result.focus_chain)}")
     print(f"  gate metric: {result.gate_metric}")
     if bw is not None:
         print(
@@ -82,12 +95,12 @@ def _report(result: opt_mod.OptimizationResult) -> None:
     if result.conversation:
         c = result.conversation
         print(
-            f"  supervisor: turns={len(c.turns)} stop_reason={c.stop_reason} "
+            f"  supervisor: rounds={_rounds(c)} stop_reason={c.stop_reason} "
             f"tokens in={c.input_tokens} out={c.output_tokens}"
         )
     for i, w in enumerate(result.worker_conversations, start=1):
         print(
-            f"  worker #{i}:  turns={len(w.turns)} stop_reason={w.stop_reason} "
+            f"  worker #{i}:  rounds={_rounds(w)} stop_reason={w.stop_reason} "
             f"tokens in={w.input_tokens} out={w.output_tokens}"
         )
     if result.review is not None:
@@ -123,6 +136,31 @@ def _progress(msg: str) -> None:
     print(f"[spinwright] {msg}", file=sys.stderr, flush=True)
 
 
+def _pick_focus(
+    ws: workspace_mod.Workspace, extraction: Path, cfg: cfg_mod.Config
+) -> opt_mod.FocusHint | None:
+    """Pick the hottest in-repo function the same way ``run``'s loop does
+    (one cProfile pass + ``loop.select_focus``). Returns None if profiling
+    fails or nothing qualifies; the attempt then runs without a focus."""
+    _progress("profiling to pick a focus…")
+    try:
+        prof = cprofile.profile_cprofile(
+            venv_mod.python_executable(ws),
+            extraction,
+            iterations=200,
+            cwd=ws.repo_dir,
+        )
+    except DriverError as e:
+        _progress(f"focus profiling failed, continuing without a focus: {e}")
+        return None
+    focus = loop_mod.select_focus(
+        prof, ws.repo_dir.resolve(), [], corpus_dir=cfg.corpus.dir
+    )
+    if focus is not None:
+        _progress(f"focus → {focus.qualname or focus.funcname}")
+    return focus
+
+
 def run(
     args: argparse.Namespace,
     *,
@@ -139,11 +177,15 @@ def run(
     if models is None:
         return 2
 
+    focus = (
+        None if getattr(args, "no_focus", False) else _pick_focus(ws, extraction, cfg)
+    )
     result = opt_mod.optimize_once(
         ws=ws,
         extraction_path=extraction,
         config=cfg,
         models=models,
+        focus_hint=focus,
         on_progress=_progress,
     )
     _report(result)

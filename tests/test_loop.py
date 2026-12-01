@@ -194,6 +194,23 @@ def test_select_focus_skips_extraction_harness(tmp_path: Path):
     assert focus.funcname == "user_func"
 
 
+def test_select_focus_when_workspace_path_contains_corpus_name(tmp_path: Path):
+    """Regression: a workspace under e.g. ``~/src/spinwright-sf/`` has the
+    corpus name ``spinwright`` in every path; only the repo-relative
+    ``spinwright/`` directory is harness."""
+    repo = tmp_path / "spinwright-sf" / "repo"
+    (repo / "spinwright").mkdir(parents=True)
+    prof = _profile(
+        _entry("harness", str(repo / "spinwright" / "x.py"), cumtime=99.0),
+        _entry("to_frame", str(repo / "pkg" / "reduce.py"), cumtime=5.0),
+        _entry("helper", str(repo / "pkg" / "spinwright_util.py"), cumtime=1.0),
+    )
+    focus = loop.select_focus(prof, repo, explored=[])
+    assert focus is not None and focus.funcname == "to_frame"
+    focus = loop.select_focus(prof, repo, explored=[focus.explored_key])
+    assert focus is not None and focus.funcname == "helper"
+
+
 def test_select_focus_returns_none_when_all_explored(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -619,3 +636,48 @@ def test_loop_records_explored_for_rejections(tmp_path: Path):
     # All three iterations added to explored, each with a distinct focus key
     assert len(result.explored) == 3
     assert len(set(result.explored)) == 3
+
+
+def test_loop_marks_final_focus_explored_too(tmp_path: Path, monkeypatch):
+    """When an attempt ends on a different function (automatic descent or a
+    supervisor refocus), both the picked and the final focus are explored."""
+    from spinwright.optimization.optimize import FocusHint
+
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = _cfg(max_iters=1)
+    final = FocusHint(
+        funcname="deep", filename="/x.py", lineno=7, explored_key="/x.py:7:deep"
+    )
+
+    def _fake_optimize_once(*, focus_hint, extraction_path, **kwargs):
+        return loop.OptimizationResult(
+            accepted=False,
+            nodeid_or_extraction=str(extraction_path),
+            baseline_walltime=None,
+            candidate_walltime=None,
+            baseline_callgrind=None,
+            candidate_callgrind=None,
+            candidate_verify=None,
+            relative_improvement=0.0,
+            relative_walltime_improvement=0.0,
+            relative_callgrind_improvement=None,
+            gate_metric="walltime_median",
+            threshold=0.2,
+            diff="",
+            commit_sha=None,
+            rejection_reason="below threshold",
+            conversation=None,
+            extraction_path=extraction_path,
+            focus=final,
+            focus_chain=[focus_hint.funcname, "deep (90% of its caller's time)"],
+        )
+
+    monkeypatch.setattr(loop, "optimize_once", _fake_optimize_once)
+    result = loop.run_loop(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(FakeClient(), "claude-test"),
+    )
+    assert len(result.explored) == 2
+    assert result.explored[1] == "/x.py:7:deep"

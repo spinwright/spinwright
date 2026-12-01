@@ -20,6 +20,10 @@ dev = [
     "pytest==9.0.3",
     "ruff==0.15.16",
     "build==1.5.0",
+    # Profilers the analysis drivers use (installed into target venvs by
+    # prep); needed here so tests can run the drivers with sys.executable.
+    "line_profiler==5.1.0",
+    "pyinstrument==5.1.4",
 ]
 
 [project.scripts]
