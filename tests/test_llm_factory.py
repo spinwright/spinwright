@@ -155,3 +155,36 @@ def test_make_ollama_explicit_key_argument_overrides_env(monkeypatch):
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
     provider, _ = make_provider("ollama/llama3.1:8b", api_key="explicit-key")
     assert provider.name == "ollama"
+
+
+# ---------------------------------------------------------------------------
+# openrouter
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_openrouter_prefix_keeps_org_slash():
+    """OpenRouter ids are themselves ``org/model``; only the first ``/`` is
+    the provider separator."""
+    r = parse_spec("openrouter/anthropic/claude-sonnet-4.6")
+    assert r.provider_name == "openrouter"
+    assert r.model_id == "anthropic/claude-sonnet-4.6"
+
+
+def test_openrouter_latest_alias_passes_through():
+    r = parse_spec("openrouter/~anthropic/claude-sonnet-latest")
+    assert r.model_id == "~anthropic/claude-sonnet-latest"
+
+
+def test_make_openrouter_missing_key_errors_clearly(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    # An OpenAI key must not be used as a fallback; OpenRouter rejects it.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    with pytest.raises(MissingAPIKeyError, match="OPENROUTER_API_KEY"):
+        make_provider("openrouter/openai/gpt-5.2")
+
+
+def test_make_openrouter_reads_env_var(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test")
+    provider, model_id = make_provider("openrouter/openai/gpt-5.2")
+    assert provider.name == "openrouter"
+    assert model_id == "openai/gpt-5.2"

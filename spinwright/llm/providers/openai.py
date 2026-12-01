@@ -19,8 +19,8 @@ shape on every request/response boundary:
                    ↔ prompt_tokens / completion_tokens
   * cache_control     stripped on outgoing payloads (OpenAI auto-caches)
 
-OllamaProvider subclasses this one with a different ``base_url`` — the
-openai-compat endpoint at ``$OLLAMA_HOST/v1`` accepts the same payloads.
+OllamaProvider and OpenRouterProvider subclass this one with a different
+``base_url`` — their openai-compat endpoints accept the same payloads.
 """
 
 from __future__ import annotations
@@ -44,12 +44,21 @@ _STOP_REASON_MAP = {
 
 class OpenAIProvider:
     """Provider for OpenAI's Chat Completions API (and openai-compatible
-    endpoints such as Ollama, which OllamaProvider routes via base_url)."""
+    endpoints such as Ollama and OpenRouter, which subclasses route via
+    base_url)."""
 
     name = "openai"
 
-    def __init__(self, api_key: str, *, base_url: str | None = None) -> None:
-        self._client = OpenAI(api_key=api_key, base_url=base_url)
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        base_url: str | None = None,
+        default_headers: dict[str, str] | None = None,
+    ) -> None:
+        self._client = OpenAI(
+            api_key=api_key, base_url=base_url, default_headers=default_headers
+        )
 
     def create_message(
         self,

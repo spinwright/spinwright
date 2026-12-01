@@ -29,7 +29,7 @@ class AmbiguousModelSpecError(ValueError):
 
 @dataclass(frozen=True)
 class ResolvedSpec:
-    provider_name: str  # "anthropic" | "openai" | "ollama"
+    provider_name: str  # "anthropic" | "openai" | "ollama" | "openrouter"
     model_id: str  # The string passed to the upstream API
 
 
@@ -38,7 +38,7 @@ class ResolvedSpec:
 # ---------------------------------------------------------------------------
 
 
-_KNOWN_PROVIDERS = {"anthropic", "openai", "ollama"}
+_KNOWN_PROVIDERS = {"anthropic", "openai", "ollama", "openrouter"}
 
 
 _HEURISTICS: list[tuple[re.Pattern[str], str]] = [
@@ -51,9 +51,9 @@ _HEURISTICS: list[tuple[re.Pattern[str], str]] = [
 def parse_spec(spec: str) -> ResolvedSpec:
     """Parse ``provider/model`` or a bare name into a ResolvedSpec.
 
-    ``ollama/llama3.1:8b`` works because we split on the *first* ``/`` only —
-    the rest of the model id (including any colons or further slashes) passes
-    through unchanged.
+    ``ollama/llama3.1:8b`` and ``openrouter/anthropic/claude-sonnet-4.6`` work
+    because we split on the *first* ``/`` only — the rest of the model id
+    (including any colons or further slashes) passes through unchanged.
     """
     if not spec or not spec.strip():
         raise AmbiguousModelSpecError("model spec is empty")
@@ -100,6 +100,7 @@ def make_provider(
                     self-hosted endpoint, the key is optional — the factory
                     treats explicit-host as "user picked a target that
                     doesn't need auth" and skips the eager check.
+      * openrouter → ``OPENROUTER_API_KEY``
 
     Raises ``MissingAPIKeyError`` (the provider needs a key and none was found)
     or ``AmbiguousModelSpecError`` (the spec can't be routed).
@@ -153,6 +154,17 @@ def make_provider(
         from spinwright.llm.providers.ollama import OllamaProvider
 
         return OllamaProvider(api_key=key), resolved.model_id
+
+    if resolved.provider_name == "openrouter":
+        key = api_key or os.environ.get("OPENROUTER_API_KEY")
+        if not key:
+            raise MissingAPIKeyError(
+                "openrouter provider needs an API key — "
+                "set OPENROUTER_API_KEY or pass api_key=..."
+            )
+        from spinwright.llm.providers.openrouter import OpenRouterProvider
+
+        return OpenRouterProvider(api_key=key), resolved.model_id
 
     # Unreachable — parse_spec only returns known providers, but keep the
     # branch so a future provider can't silently fall through.

@@ -83,7 +83,7 @@ spinwright/
 ├── llm/
 │   ├── dispatch.py        # provider-agnostic tool-use conversation loop
 │   ├── factory.py         # model-spec routing + API-key resolution
-│   └── providers/         # base, anthropic, openai, ollama
+│   └── providers/         # base, anthropic, openai, ollama, openrouter
 ├── measurement/
 │   ├── walltime.py        # timeit autorange driver wrapper
 │   ├── callgrind.py       # valgrind two-run subtraction
@@ -131,6 +131,7 @@ spinwright/
   | `anthropic/<model_id>` | Anthropic SDK | `anthropic/claude-opus-4-7` |
   | `openai/<model_id>` | OpenAI Chat Completions API | `openai/gpt-4o` |
   | `ollama/<model_id>` | Ollama via OpenAI-compat (`$OLLAMA_HOST/v1`; default Ollama Cloud `https://ollama.com`) | `ollama/kimi-k2.7-code` |
+  | `openrouter/<org>/<model>` | OpenRouter via OpenAI-compat (`https://openrouter.ai/api/v1`); everything after the first `/` is the OpenRouter model id | `openrouter/anthropic/claude-sonnet-4.6` |
   | bare `claude-*` / `claude_*` | anthropic (heuristic) | `claude-opus-4-7` |
   | bare `gpt-*` / `o[1-9]…` | openai (heuristic) | `gpt-4o`, `o4-mini` |
   | anything else | `AmbiguousModelSpecError` — use `provider/model` | — |
@@ -141,10 +142,11 @@ spinwright/
   |---|---|---|
   | anthropic | `ANTHROPIC_API_KEY` | yes |
   | openai | `OPENAI_API_KEY` | yes |
+  | openrouter | `OPENROUTER_API_KEY` (passed explicitly; never falls back to `OPENAI_API_KEY`). Requests carry OpenRouter's optional app-attribution headers (`HTTP-Referer` = spinwright repo URL, `X-OpenRouter-Title: spinwright`). | yes |
   | ollama | `OLLAMA_API_KEY` for Ollama Cloud (default). Setting a non-empty `OLLAMA_HOST` targets a self-hosted server and no key is required (a placeholder is sent). | cloud: yes |
 
 - **Provider abstraction.** All providers normalize to Anthropic-style content blocks (`text` / `tool_use`), Anthropic `stop_reason` vocabulary, and `input_tokens`/`output_tokens` usage. The dispatch loop is provider-agnostic.
-- **Caching.** A `cache_control: ephemeral` marker is placed on the system block (which, given Anthropic's prefix ordering, also covers the tool definitions). The OpenAI/Ollama providers flatten the system prompt and drop the marker.
+- **Caching.** A `cache_control: ephemeral` marker is placed on the system block (which, given Anthropic's prefix ordering, also covers the tool definitions). The OpenAI/Ollama/OpenRouter providers flatten the system prompt and drop the marker.
 - **Token accounting.** Per conversation, input/output/cache-read/cache-write tokens are accumulated. Only `input_tokens + output_tokens` of *optimization* conversations count toward `budget.tokens_per_run`; extraction tokens are not counted.
 
 ### 4.3 Implementation Language
@@ -445,7 +447,7 @@ Target repos copy the stub to `.github/workflows/spinwright.yml` and pin `@ref`;
 
 ### 12.1 Secrets
 
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_API_KEY` (all optional; supply the one the model spec needs — `make_provider` names any missing variable). `GITHUB_TOKEN` is used as `GH_TOKEN` for `gh pr create`. Job permissions: `contents: write`, `pull-requests: write`; `ubuntu-latest`, 90-minute timeout.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY` (all optional; supply the one the model spec needs — `make_provider` names any missing variable). `GITHUB_TOKEN` is used as `GH_TOKEN` for `gh pr create`. Job permissions: `contents: write`, `pull-requests: write`; `ubuntu-latest`, 90-minute timeout.
 
 ### 12.2 Inputs (`optimize.yml`)
 
@@ -535,7 +537,7 @@ Progress is logged to stderr. Raw profiler and callgrind outputs are written to 
 2. **M2 — Single-shot optimization. ✅** Callgrind via two-run subtraction with auto-scaling, wired into the gate (Callgrind when available, else median wall time); cProfile tool; `optimize`.
 3. **M3 — Loop + regression check. ✅ (BFS)** Multi-iteration loop with focus hints and `explored`, token / wall-clock / iteration budgets, linear-revert-or-drop-all regression check; `run`.
 4. **M4 — PR assembly. ✅** Title/body rendering, run directory with `PR.md` + `run_summary.json`, local and github_action publish modes, `--no-pr`, `--runs-dir`, `--always-publish` review PRs.
-5. **M5 — GitHub Action. ✅** Reusable workflow + caller stub, CLI trailers, multi-provider model selection (Anthropic / OpenAI / Ollama Cloud), PyPI publishing via CI.
+5. **M5 — GitHub Action. ✅** Reusable workflow + caller stub, CLI trailers, multi-provider model selection (Anthropic / OpenAI / Ollama Cloud; OpenRouter added in 1.1.0), PyPI publishing via CI.
 6. **M6 — Hardening. Not started.** Structured per-turn logging, per-model token accounting, extraction reuse and baseline caching, failure-mode polish (install errors, retries), restoring integration tests.
 
 ## 18. Deferred Design
@@ -562,7 +564,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 ### Where things stand
 
 - **Version 1.1.0** (1.0.0 was released to PyPI 2026-06-18) with M1–M5 complete. The pipeline works end to end locally and as a reusable GitHub Action against static-frame.
-- **Tests:** 240 passed, 1 skipped (`pytest -q`, ~80 s). Thirteen slow/LLM-calling tests in `tests/test_optimize.py`, `tests/test_cli_optimize.py`, `tests/test_cli_run.py` and `tests/test_loop.py` are commented out, so the LLM paths have no automated coverage.
+- **Tests:** 247 passed, 1 skipped (`pytest -q`, ~80 s). Thirteen slow/LLM-calling tests in `tests/test_optimize.py`, `tests/test_cli_optimize.py`, `tests/test_cli_run.py` and `tests/test_loop.py` are commented out, so the LLM paths have no automated coverage.
 - **Effective behavior is single-shot:** `max_patches_proposed = 1` (previously 10) and a 15-minute wall clock mean a typical `run` is one focus → one edit → one gate decision. The multi-iteration machinery exists but isn't exercised by default.
 - **Recent work was model evaluation** (see `notes.txt`): running the pipeline on static-frame tests with `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result integrated (`test_type_blocks_group_d`), several tests still being evaluated, and one (`test_frame_assign_apply_element_a`) where repeated attempts found nothing. These results live only in notes and PRs; there is no structured record.
 - The default model string (`claude-opus-4-7`) predates the models now being evaluated.

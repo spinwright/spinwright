@@ -8,6 +8,7 @@
 # Required repository secrets (only the one(s) for your chosen model):
 #   ANTHROPIC_API_KEY  — required if model is `anthropic/...` (or bare `claude-*`).
 #   OPENAI_API_KEY     — required if model is `openai/...` (or bare `gpt-*`/`o[1-9]-*`).
+#   OPENROUTER_API_KEY — required if model is `openrouter/<org>/<model>`.
 #   OLLAMA_API_KEY     — required if model is `ollama/...` (hosted Ollama Cloud,
 #                        https://ollama.com, is the default endpoint).
 #   GITHUB_TOKEN       — auto-provided by Actions, no setup needed.
@@ -43,7 +44,7 @@ on:
         required: false
         default: ""
       model:
-        description: "Model spec (e.g. anthropic/claude-opus-4-7, openai/gpt-4o, ollama/glm-5.2). Blank = config default."
+        description: "Model spec (e.g. anthropic/claude-opus-4-7, openai/gpt-4o, ollama/glm-5.2, openrouter/anthropic/claude-sonnet-4.6). Blank = config default."
         required: false
         default: ""
       always_publish:
@@ -64,9 +65,10 @@ jobs:
       # Self-hosted Ollama endpoint; omit to use Ollama Cloud.
       # ollama_host: 'http://10.0.0.5:11434'
     secrets:
-      # Forward all three. Only the one matching your chosen model must be
+      # Forward all four. Only the one matching your chosen model must be
       # set as a repository secret. Ollama Cloud (the default for ollama/)
       # needs OLLAMA_API_KEY; a self-hosted `ollama_host` needs none.
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}

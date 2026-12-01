@@ -42,7 +42,7 @@ class Provider(Protocol):
         them.
     """
 
-    name: str  # "anthropic" | "openai" | "ollama"
+    name: str  # "anthropic" | "openai" | "ollama" | "openrouter"
 
     def create_message(
         self,

@@ -26,6 +26,7 @@ Set the API key for whatever LLM provider you'll use:
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-...   # for anthropic/claude-*
 export OPENAI_API_KEY=sk-...          # for openai/gpt-* and openai/o[1-9]-*
+export OPENROUTER_API_KEY=sk-or-v1-... # for openrouter/<org>/<model>
 export OLLAMA_API_KEY=...             # for ollama/* against Ollama Cloud
 ```
 
@@ -180,7 +181,7 @@ commit was made, and 1 when nothing survives or the regression check fails.
 ## Model selection
 
 The `--model` flag (or `[models].model` in `spinwright.toml`) picks the LLM.
-Three providers; explicit `provider/model_id` always works, bare names are
+Four providers; explicit `provider/model_id` always works, bare names are
 auto-routed via heuristics.
 
 | Spec | Provider | Heuristic for bare names |
@@ -188,10 +189,18 @@ auto-routed via heuristics.
 | `anthropic/claude-opus-4-7` | Anthropic API | bare `claude-*` |
 | `openai/gpt-4o`, `openai/o4-mini` | OpenAI API | bare `gpt-*`, `o[1-9]-*` |
 | `ollama/glm-5.2` | Ollama Cloud (default) or self-hosted | none — always prefix |
+| `openrouter/anthropic/claude-sonnet-4.6` | [OpenRouter](https://openrouter.ai) | none — always prefix |
+
+OpenRouter model ids are its own `<org>/<model>` ids (see
+[openrouter.ai/models](https://openrouter.ai/models)); everything after
+`openrouter/` is passed through unchanged, including `~…-latest` aliases.
+Spinwright's agents depend on tool calling, so pick a model listed with tool
+support ([filter](https://openrouter.ai/models?supported_parameters=tools)).
 
 Each provider reads one env var:
 - `ANTHROPIC_API_KEY` for Anthropic
 - `OPENAI_API_KEY` for OpenAI
+- `OPENROUTER_API_KEY` for OpenRouter (never falls back to `OPENAI_API_KEY`)
 - `OLLAMA_API_KEY` for Ollama Cloud (the default). Set `OLLAMA_HOST` to a
   self-hosted endpoint (e.g. `http://localhost:11434`) to bypass the key
   check — local servers don't authenticate.
@@ -248,7 +257,8 @@ stub.
 ### Setup (one-time, in the target repo)
 
 1. Add the API key as a repository secret:
-   - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_API_KEY` — whichever
+   - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or
+     `OLLAMA_API_KEY` — whichever
      matches the model you'll target.
 2. Drop the caller stub from
    [`examples/github-action.yml`](./examples/github-action.yml) at
@@ -284,7 +294,7 @@ either way.
 
 ### Caveats
 
-- **Reusable-workflow secrets aren't conditionally required.** All three
+- **Reusable-workflow secrets aren't conditionally required.** All four
   API-key secrets are declared `required: false`; if the wrong one is set
   for the chosen model, spinwright raises a clear `MissingAPIKeyError` early.
 - **`gh pr create` runs from the checkout, not from spinwright.** The
