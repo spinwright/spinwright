@@ -620,7 +620,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 
 ## 19. Picking This Up
 
-*Updated 2026-11-30, at the end of a working session after ~5 months away.*
+*Updated 2026-12-01, at the end of a two-day working session after ~5 months away. All of the work below is committed and pushed to `main` (through `a682158`).*
 
 ### Where things stand
 
@@ -762,8 +762,8 @@ Designed at the outset but not built. Retained as direction, not commitment.
 1. **Mixed-provider smoke run.** Roles on different providers are covered by tests but not run live. Run `spinwright optimize ../spinwright-sf --extraction <stem> --worker-model ollama/glm-5.2`, or an `openrouter/...` worker.
 2. **Live `extract` with the harness review.** It has only been exercised with fakes. Run `spinwright extract ../spinwright-sf --test <nodeid>` and check the verdict in NOTES.md.
 3. **One Action run on static-frame.** `static-frame/.github/workflows/spinwright.yml` is updated (2026-12-01) to track spinwright `main`: `uses: …@main` plus `spinwright_install_spec: git+…@main`. It has the `supervisor_model` / `worker_model` / `model` inputs and forwards all four API-key secrets. Before running it:
-   - push this repo's `main`, since the workflow and the package both come from it;
-   - commit the stub to static-frame's default branch (`workflow_dispatch` workflows must exist there);
+   - ~~push this repo's `main`~~ (done: `a682158`);
+   - commit and push the stub to static-frame's `master` (`workflow_dispatch` workflows must exist on the default branch). As of 2026-12-01 it's still an uncommitted change in `../static-frame`;
    - make sure `ANTHROPIC_API_KEY` is set as a static-frame repo secret (needed for the default models).
 4. **Optional: a CI job for `pytest -m slow`** (ubuntu/3.14; no keys needed). Watch for wall-time flakiness.
 5. **Release:** tag `v1.1.0` and create the GitHub release; `ci.yml` publishes to PyPI. After that, the stub's `@v1.1.0` and the workflow's `spinwright==1.1.0` resolve.
@@ -806,6 +806,18 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
    - Ask it to name the specific input sizes or call patterns where the gain might not hold.
    - Run 2's `recommend` despite +21% peak memory suggests giving memory an explicit weight, e.g. a memory increase proportionally larger than the speedup ⇒ at most `neutral`.
 7. **Measure over more samples.** Two runs on one test show the cost effect but can't separate prompt effects on patch quality from run-to-run variance. Compare per-role tokens, delegations, worker rounds, gain, memory and review verdicts on 3–5 static-frame tests, ideally once next step 1 below (structured logging) lands. Also watch whether the supervisor, which can't benchmark, now profiles the patched code itself to estimate the gain (it profiled twice after delegating in run 2); that's useful, but adds supervisor tokens.
+
+### Start here next time
+
+1. **Run the Action on static-frame** (after committing the stub there; see "Before releasing" item 3). It's the first CI run of the supervisor/worker pipeline, the analysis tools and `measure_candidate`. Check:
+   - that `prep` installs `line_profiler` / `pyinstrument` on the runner;
+   - that the per-role progress lines and the review show up in the step log and in PR.md;
+   - the tokens and wall-clock time against the 15-minute budget.
+2. **Gather more samples** before tuning further. Everything since 2026-11-30 is based on 1–2 runs per version on 5 static-frame tests. A few runs per test, ideally with the structured logging from next step 1, would separate prompt effects from run-to-run variance.
+3. **Decide whether a `not_recommended` review should gate** (§16 Q6). The reduce `order='F'` patch is the motivating case.
+4. **Then release 1.1.0** ("Before releasing" above).
+
+Scratch state: `../spinwright-sf/repo` branch `spinwright/prep` carries the accepted patches `cf92497` (frame_group_c, −59%), `de3eed3` (pivot, −37%) and `2872852` (reduce, −23%, review: not_recommended; likely revert). Branch `sw-live-run-1` keeps the first live run's patch (`ae72f13`).
 
 ### Suggested next steps
 
