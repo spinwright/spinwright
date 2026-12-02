@@ -180,13 +180,19 @@ def build_extraction_tools(
     ]
 
 
-_SUPERVISOR_READONLY_TOOLS = ("profile_cprofile", "read_source", "git_diff")
+_SUPERVISOR_READONLY_TOOLS = (
+    "profile_cprofile",
+    "read_source",
+    "read_lines",
+    "git_diff",
+)
 
 
 def build_supervisor_tools(
     *,
     delegate: Callable[[dict], Any],
     refocus: Callable[[dict], Any] | None = None,
+    measure: Callable[[dict], Any] | None = None,
     **worker_kwargs: Any,
 ) -> list[ToolDefinition]:
     """Tools for the optimization supervisor: read-only analysis
@@ -231,9 +237,34 @@ def build_supervisor_tools(
         if refocus is not None
         else []
     )
+    measure_tools = (
+        [
+            ToolDefinition(
+                name="measure_candidate",
+                description=(
+                    "Measure the current working tree with the orchestrator's "
+                    "own wall-time measurement (the same as for the final "
+                    "gate decision, minus Callgrind) and compare it with this "
+                    "attempt's baseline: medians, % improvement vs the "
+                    "threshold, verify() result, peak memory. Limited uses; "
+                    "use it to decide whether a delegated patch is good "
+                    "enough or worth another iteration, instead of profiling."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+                handler=measure,
+            )
+        ]
+        if measure is not None
+        else []
+    )
     return [
         *readonly,
         *refocus_tools,
+        *measure_tools,
         *_build_analysis_tools(
             venv_python=worker_kwargs["venv_python"],
             extraction_path=worker_kwargs["extraction_path"],
@@ -379,7 +410,14 @@ def build_worker_tools(
     """
 
     def _read_source(args: dict) -> dict:
-        return source.read_source(venv_python=venv_python, qualname=args["qualname"])
+        return source.cap_source(
+            source.read_source(venv_python=venv_python, qualname=args["qualname"])
+        )
+
+    def _read_lines(args: dict) -> dict:
+        return source.read_lines(
+            workspace_root, args["path"], args["start"], args["end"]
+        )
 
     def _edit_file(args: dict) -> dict:
         result = edit.edit_file(
@@ -515,8 +553,32 @@ def build_worker_tools(
             handler=_profile_cprofile,
         ),
         ToolDefinition(
+            name="read_lines",
+            description=(
+                "Read lines start..end (1-based, inclusive; at most "
+                f"{source.READ_LINES_MAX}) of a file in the workspace. Use it "
+                "for part of a large class or module instead of reading it all."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start": {"type": "integer"},
+                    "end": {"type": "integer"},
+                },
+                "required": ["path", "start", "end"],
+                "additionalProperties": False,
+            },
+            handler=_read_lines,
+        ),
+        ToolDefinition(
             name="read_source",
-            description="Resolve a dotted qualname to its source code, file, and line range.",
+            description=(
+                "Resolve a dotted qualname to its source code, file, and line "
+                f"range. Output is capped at {source.READ_SOURCE_MAX_CHARS:,} "
+                "characters; prefer a specific function or method over a whole "
+                "class or module."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {"qualname": {"type": "string"}},

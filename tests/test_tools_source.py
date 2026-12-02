@@ -141,3 +141,46 @@ def test_list_tests_supports_pattern(tmp_path: Path):
     repo = _init_tiny_pytest_repo(tmp_path)
     nodeids = source.list_tests(PY, repo, pattern="test_three")
     assert nodeids == ["tests/test_b.py::test_three"]
+
+
+# ---------------------------------------------------------------------------
+# Bounded reads
+# ---------------------------------------------------------------------------
+
+
+def test_cap_source_leaves_small_sources_alone():
+    payload = {"path": "/r/m.py", "lineno": 10, "source": "def f():\n    pass\n"}
+    assert source.cap_source(payload, max_chars=100) == payload
+
+
+def test_cap_source_truncates_at_a_line_boundary_with_a_hint():
+    body = "".join(f"    x{i} = {i}\n" for i in range(100))
+    payload = {"path": "/r/m.py", "lineno": 10, "source": "class C:\n" + body}
+    out = source.cap_source(payload, max_chars=120)
+    assert out["truncated"] is True
+    assert len(out["source"]) <= 120
+    assert out["source"].endswith("\n")  # whole lines only
+    assert out["total_lines"] == 101
+    shown = out["source"].count("\n")
+    assert f"Showing lines 10-{10 + shown - 1} of 10-110" in out["hint"]
+    assert "read_lines" in out["hint"]
+    assert payload["source"].startswith("class C:") and "truncated" not in payload
+
+
+def test_read_lines_returns_a_bounded_range(tmp_path: Path):
+    f = tmp_path / "repo" / "big.py"
+    f.parent.mkdir()
+    f.write_text("".join(f"line {i}\n" for i in range(1, 501)))
+    r = source.read_lines(tmp_path, "repo/big.py", 10, 12)
+    assert (r["start"], r["end"], r["total_lines"]) == (10, 12, 500)
+    assert r["text"] == "line 10\nline 11\nline 12\n"
+    capped = source.read_lines(tmp_path, "repo/big.py", 1, 10_000, max_lines=50)
+    assert (capped["start"], capped["end"]) == (1, 50)
+
+
+def test_read_lines_rejects_paths_outside_the_workspace(tmp_path: Path):
+    from spinwright.tools.edit import WorkspaceEscapeError
+
+    (tmp_path / "ws").mkdir()
+    with pytest.raises(WorkspaceEscapeError):
+        source.read_lines(tmp_path / "ws", "../secret.txt", 1, 5)

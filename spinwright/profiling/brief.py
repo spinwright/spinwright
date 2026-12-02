@@ -42,9 +42,13 @@ _GRAPH_LIMIT = 10  # fetch more than we print, so in-repo callees aren't cut
 class FocusAnalysis:
     text: str | None
     focus: "FocusHint | None"  # final focus (after any descent), exact qualname
-    chain: list[str] = field(
-        default_factory=list
-    )  # e.g. ["to_frame", "_prepare_items (88%)"]
+    # Labels from the picked focus to the final one, e.g.
+    # ["to_frame", "_prepare_items (88% of its caller's time)"].
+    chain: list[str] = field(default_factory=list)
+    # The final focus's source (≤ SOURCE_MAX_CHARS) and where it lives, so
+    # worker delegations can carry it instead of the worker re-reading it.
+    source: str | None = None
+    source_location: str | None = None  # "path:first_line"
 
 
 def location(focus: "FocusHint") -> str:
@@ -113,7 +117,14 @@ def analyze_focus(
     text = "\n\n".join(sections)
     if len(text) > BRIEF_MAX_CHARS:
         text = text[:BRIEF_MAX_CHARS] + "\n... (brief truncated)"
-    return FocusAnalysis(text=text, focus=focus, chain=chain)
+    src = lines.get("function_source") if "error" not in lines else None
+    return FocusAnalysis(
+        text=text,
+        focus=focus,
+        chain=chain,
+        source=src,
+        source_location=f"{lines['file']}:{lines['first_line']}" if src else None,
+    )
 
 
 def build_focus_brief(

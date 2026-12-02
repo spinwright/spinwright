@@ -186,13 +186,16 @@ def test_only_the_supervisor_gets_analysis_tools(toy):
     )
     sup = {
         t.name
-        for t in registry.build_supervisor_tools(delegate=dict, refocus=dict, **kwargs)
+        for t in registry.build_supervisor_tools(
+            delegate=dict, refocus=dict, measure=dict, **kwargs
+        )
     }
     wrk = {t.name for t in registry.build_worker_tools(**kwargs)}
     new = {"profile_lines", "call_graph", "profile_sampling"}
     assert new <= sup
     assert not (new & wrk)
     assert "delegate_to_worker" in sup and "refocus" in sup
+    assert "measure_candidate" in sup and "measure_candidate" not in wrk
     assert "edit_file" not in sup
 
 
@@ -272,3 +275,58 @@ def test_ensure_packages_never_installs_outside_a_venv(monkeypatch):
     assert err and "not a virtual environment" in err
     assert not any("pip" in c for c in calls)
     venv_mod._ensured.clear()
+
+
+def test_focus_analysis_carries_source_for_delegations(toy):
+    repo, harness = toy
+    a = brief.analyze_focus(PY, harness, "toypkg.slow_sum", cwd=repo)
+    assert a.source is not None and a.source.startswith("def slow_sum(xs):")
+    assert a.source_location == "toypkg/__init__.py:1"
+
+
+def test_worker_message_includes_focus_source_and_flags_staleness():
+    from spinwright.optimization import optimize
+
+    src = ("toypkg/__init__.py:1", "def slow_sum(xs):\n    return 0\n")
+    first = optimize._build_worker_message(
+        extraction_path=Path("/h.py"),
+        focus_hint=None,
+        task="do it",
+        focus_source=src,
+    )
+    assert "def slow_sum(xs):" in first and "no need to read_source" in first
+    assert first.index("def slow_sum") < first.index("Task from the supervisor")
+    later = optimize._build_worker_message(
+        extraction_path=Path("/h.py"),
+        focus_hint=None,
+        task="fix it",
+        focus_source=src,
+        source_may_be_stale=True,
+    )
+    assert "Earlier delegations may have edited it" in later
+
+
+def test_both_roles_get_read_lines(toy):
+    repo, harness = toy
+    kwargs = dict(
+        workspace_root=repo, repo_dir=repo, venv_python=PY, extraction_path=harness
+    )
+    sup = {t.name for t in registry.build_supervisor_tools(delegate=dict, **kwargs)}
+    wrk = {t.name for t in registry.build_worker_tools(**kwargs)}
+    assert "read_lines" in sup and "read_lines" in wrk
+
+
+def test_supervisor_prompt_points_to_measure_candidate():
+    from spinwright.optimization import optimize
+
+    prompt = optimize._build_system_prompt(
+        threshold=0.2,
+        primary_metric="walltime_median",
+        focus_hint=None,
+        tools=[],
+        max_measures=2,
+    )
+    assert "call `measure_candidate` (at most 2 times)" in " ".join(prompt.split())
+    assert "Never use the profilers to estimate a patch's gain" in " ".join(
+        prompt.split()
+    )

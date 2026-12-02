@@ -106,3 +106,65 @@ def _find_test_node(
                     if isinstance(item, ast.FunctionDef) and item.name == method_name:
                         return item, node
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Bounded source reads (for LLM tools)
+# ---------------------------------------------------------------------------
+
+# read_source can return a whole large class or module; every later round of
+# the conversation re-sends that tool result, so cap it.
+READ_SOURCE_MAX_CHARS = 8_000
+READ_LINES_MAX = 200
+
+
+def cap_source(payload: dict, max_chars: int = READ_SOURCE_MAX_CHARS) -> dict:
+    """Truncate a ``read_source`` result's ``source`` at a line boundary,
+    noting which lines were shown and how to read the rest."""
+    src = payload.get("source", "")
+    if len(src) <= max_chars:
+        return payload
+    lines = src.splitlines(keepends=True)
+    shown, size = [], 0
+    for line in lines:
+        if size + len(line) > max_chars:
+            break
+        shown.append(line)
+        size += len(line)
+    first = payload.get("lineno", 1)
+    last_shown = first + len(shown) - 1
+    out = dict(payload)
+    out["source"] = "".join(shown)
+    out["truncated"] = True
+    out["total_lines"] = len(lines)
+    out["hint"] = (
+        f"Showing lines {first}-{last_shown} of {first}-{first + len(lines) - 1} "
+        f"in {payload.get('path')}. Read only what you need: read_source a "
+        "specific method (pkg.mod.Class.method), or read_lines(path, start, end)."
+    )
+    return out
+
+
+def read_lines(
+    workspace_root: Path,
+    path: str,
+    start: int,
+    end: int,
+    *,
+    max_lines: int = READ_LINES_MAX,
+) -> dict:
+    """Return lines ``start``..``end`` (1-based, inclusive) of a file inside
+    the workspace (target repo or its venv), at most ``max_lines`` lines."""
+    from spinwright.tools.edit import _resolve_within
+
+    abs_path = _resolve_within(workspace_root, path)
+    all_lines = abs_path.read_text().splitlines(keepends=True)
+    start = max(1, int(start))
+    end = min(len(all_lines), int(end), start + max_lines - 1)
+    return {
+        "path": str(abs_path),
+        "start": start,
+        "end": end,
+        "total_lines": len(all_lines),
+        "text": "".join(all_lines[start - 1 : end]),
+    }

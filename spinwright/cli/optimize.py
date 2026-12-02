@@ -103,6 +103,14 @@ def _report(result: opt_mod.OptimizationResult) -> None:
             f"  worker #{i}:  rounds={_rounds(w)} stop_reason={w.stop_reason} "
             f"tokens in={w.input_tokens} out={w.output_tokens}"
         )
+    for i, m in enumerate(result.candidate_measures, start=1):
+        if "error" in m:
+            print(f"  supervisor measure #{i}: error")
+        else:
+            print(
+                f"  supervisor measure #{i}: {m['improvement']} wall time "
+                f"(verify {'passed' if m['verify_passed'] else 'FAILED'})"
+            )
     if result.review is not None:
         r = result.review
         print(f"  supervisor review (advisory): {r.verdict}")

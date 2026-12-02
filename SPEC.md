@@ -293,7 +293,7 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
    - **Automatic descent.** Ranking by cumulative time tends to pick thin wrappers. While one *in-repo* callee accounts for ≥ 70% (`DESCEND_SHARE`) of the current function's cumulative time, the focus moves to that callee, up to 6 levels (`MAX_DESCENT`). Example: `to_frame → _prepare_items (88%) → __iter__ → _axis_group_loc_items → _axis_group_iloc_items`, which stops where 89% of the time is one `blocks.sort(...)` line.
    - **Brief** for the final function: the descent chain, call graph (top 5 callers/callees), hottest lines (top 8), and source (≤ 4,000 chars). It's addressed by cProfile `file:line:func` location and carries the exact `module.Class.method` qualname; ≤ 8,000 chars; omitted on failure.
 
-   The final focus replaces the picked one for the rest of the attempt. Then start the **supervisor** conversation with the harness path, baseline numbers, the `FocusHint` and the brief. During the conversation the supervisor can move the focus itself with `refocus(qualname)` (§8.2), e.g. back up the chain to a caller where a batched fix belongs. The prompt says to start from the brief, use the analysis tools only for missing detail, and not to re-profile to benchmark candidate patches. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. The supervisor prompt asks for a complete first delegation (exact files/functions, the concrete new code or algorithm, edge cases and required fallbacks, and "run `sanity_check` once, don't benchmark"), reserving later delegations for fixing a specific diff problem, and asks for minimal patches that avoid private-attribute coupling and extra code paths. Each `delegate_to_worker(task)` call runs a separate **worker** conversation (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, call `sanity_check` once after editing, never time/benchmark/profile, `run_python` only for specific behavior checks; at most `budget.max_worker_turns` rounds, default 20), and returns `{worker_summary, stop_reason, rounds_used, round_limit, diff, delegations_remaining}` (+ a `warning` if the worker hit its round limit) to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
+   The final focus replaces the picked one for the rest of the attempt. Then start the **supervisor** conversation with the harness path, baseline numbers, the `FocusHint` and the brief. During the conversation the supervisor can move the focus itself with `refocus(qualname)` (§8.2), e.g. back up the chain to a caller where a batched fix belongs. The prompt says to start from the brief, use the analysis tools only for missing detail, and to check a candidate's gain only with `measure_candidate`, never with the profilers. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. The supervisor prompt asks for a complete first delegation (exact files/functions, the concrete new code or algorithm, edge cases and required fallbacks, and "run `sanity_check` once, don't benchmark"), reserving later delegations for fixing a specific diff problem, and asks for minimal patches that avoid private-attribute coupling and extra code paths. Each `delegate_to_worker(task)` call runs a separate **worker** conversation, whose first message carries the current focus function's source from the focus analysis (noted as possibly stale from the second delegation on) (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, call `sanity_check` once after editing, never time/benchmark/profile, `run_python` only for specific behavior checks; at most `budget.max_worker_turns` rounds, default 20), and returns `{worker_summary, stop_reason, rounds_used, round_limit, diff, delegations_remaining}` (+ a `warning` if the worker hit its round limit) to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
 3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Every new path seen during the attempt is tracked, since intent-to-add files no longer list as untracked; ones deleted again are dropped from the index. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
 4. Measure the candidate. Verify failure, crash or uncomputable improvement → reject, `git checkout` all tracked changes, and delete the new files.
 5. If the candidate was measured and `verify` passed, the supervisor writes an advisory **patch review** (§7.6) before the gate decision is applied (so `read_source` still sees the patched code).
@@ -347,12 +347,13 @@ Tools are bound per conversation in `tools/registry.py` (review tools in `optimi
 
 ### 8.2 Optimization Conversations
 
-`build_worker_tools` builds the full set below. The optimization **worker** gets all of it except `profile_cprofile` (profiling is the supervisor's job). The **supervisor** (`build_supervisor_tools`) gets the read-only `profile_cprofile`, `read_source`, `git_diff`, the analysis tools below, and `delegate_to_worker(task)` (§7.2); it cannot edit files or run code.
+`build_worker_tools` builds the full set below. The optimization **worker** gets all of it except `profile_cprofile` (profiling is the supervisor's job). The **supervisor** (`build_supervisor_tools`) gets the read-only `profile_cprofile`, `read_source`, `read_lines`, `git_diff`, the analysis tools below, and `delegate_to_worker(task)` (§7.2); it cannot edit files or run code.
 
 Supervisor-only analysis tools (`profiling/analysis.py`; drivers in `profiling/drivers/`, run in the target venv; output compact: paths shortened to repo-relative / `site-packages`-relative, floats rounded, lists capped; failures return `{error}`):
 
 | Tool | Parameters | Purpose |
 |---|---|---|
+| `measure_candidate` | — | The orchestrator's wall-time measurement (`walltime.measure`, same repeats as the gate) of the current working tree vs this attempt's baseline: medians, % improvement vs the threshold, `verify` result (+ error), peak memory; a note when the gate is Callgrind. At most `budget.max_candidate_measures` (default 2) per attempt; further calls return an error. Results are recorded on `OptimizationResult.candidate_measures`. Gives the supervisor a cheap, explicit way to decide whether to iterate, instead of improvising with profilers. |
 | `refocus` | `qualname` (dotted name or `file:LINE:func`) | Make that function the attempt's focus and return its full analysis (call graph, hottest lines, source; no automatic descent) in one call. It replaces several separate tool rounds when the work is elsewhere. |
 | `profile_lines` | `qualname` (dotted name or `file:LINE:func`), `iterations?` (50) | line_profiler on one function while `run()` executes: per-line hits, time, % of the function (top 40 lines, source order) |
 | `call_graph` | `qualname` (same forms) | cProfile callers (top 10 by calls) and callees (top 10 by cumtime, incl. NumPy/C) of one function |
@@ -364,7 +365,8 @@ Supervisor-only analysis tools (`profiling/analysis.py`; drivers in `profiling/d
 |---|---|---|
 | `sanity_check` | — | Run the harness's setup → run → verify once against the working tree (`process.sanity_check`, also used after extraction); returns `{passed, error}`. No timing. |
 | `profile_cprofile` | `iterations?` (default `walltime_repeats × 200`), `include_external?` (false), `exclude_paths?`, `sort_by?` (`tottime`/`cumtime`/`tottime_per_call`/`cumtime_per_call`; default `cumtime`), `limit?` (25) | Profile the harness; structured entries |
-| `read_source` | `qualname` | As above |
+| `read_source` | `qualname` | As above, but output capped at 8,000 chars (cut at a line boundary, with a hint naming the lines shown and suggesting `read_lines` or a narrower qualname) |
+| `read_lines` | `path`, `start`, `end` | Lines start..end (1-based, ≤ 200) of a workspace file; for part of a large class/module |
 | `edit_file` | `path`, `old_string`, `new_string` | As above |
 | `write_file` | `path`, `content` | As above |
 | `run_python` | `code`, `timeout_seconds?` | As above |
@@ -411,6 +413,7 @@ max_wall_clock_minutes = 15    # <= 0 disables
 max_extraction_turns = 100     # per-conversation turn cap (every conversation, any role)
 max_worker_delegations = 4     # delegate_to_worker calls per optimization attempt
 max_worker_turns = 20          # model rounds per delegated worker conversation
+max_candidate_measures = 2     # supervisor measure_candidate calls per attempt
 max_extraction_revisions = 1   # worker revisions after a "revise" harness review
 
 [models]
@@ -622,7 +625,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 ### Where things stand
 
 - **Version 1.1.0, unreleased.** 1.0.0 was released to PyPI on 2026-06-18. 1.1.0 adds everything in "Done this session" below. The pipeline works end to end locally, and as a reusable GitHub Action against static-frame (verified with 1.0.0-era code; not yet re-run in CI with 1.1.0).
-- **Tests:** 288 passed, 1 skipped by default (`pytest`, ~40 s). There are also 15 `slow` tests (`pytest -m slow`, ~90 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
+- **Tests:** 296 passed, 1 skipped by default (`pytest`, ~40 s). There are also 16 `slow` tests (`pytest -m slow`, ~95 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
 - **Two model roles.** A supervisor (default `anthropic/claude-opus-5-5`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
 - **Single-shot by default:** `max_patches_proposed = 1` and a 15-minute wall clock, so a typical `run` is one focus → one delegated patch → one gate decision → one review.
 - **First live run with the two roles** (2026-11-30, `optimize` on `test_index_hierarchy_union` in `../spinwright-sf`, Opus supervisor + Haiku worker):
@@ -682,6 +685,31 @@ Designed at the outset but not built. Retained as direction, not commitment.
     - cap `read_source` output, or add a `read_lines(path, start, end)` tool;
     - pass the brief (focus source) into each delegation so the worker needn't read it;
     - tell the worker to read only the function it edits.
+- **Bounded worker reads** (2026-12-01; `read_source` cap, `read_lines`, focus source in delegations). Same two tests:
+
+  | Test | Version | Supervisor rounds | Supervisor tokens (in) | Worker tokens (in) | Delegations | Result |
+  |---|---|---|---|---|---|---|
+  | `pivot_core_a` | descent + refocus | 6 | 45k | 153k | 1 | −9.1% |
+  | | + bounded reads | 8 | 73k | **91k** | 1 | **−10.2%** |
+  | `reduce_to_frame_a1` | descent + refocus | 12 | 144k | 136k | 2 | −1.5% |
+  | | + bounded reads | 21 | **439k** | 92k (4 delegations) | 4 | −10.7% |
+
+  - **Worker cost:** the fix works. Worker reads now use `read_lines` and the attached source. The largest worker round fell from ~22k to ~9–14k input tokens; pivot worker input is −40%.
+  - **Supervisor regression on the hard target:** on `reduce_to_frame_a1` (no ≥20% patch has been found in 7 attempts) the supervisor fell back into try → measure → retry. It ran `profile_sampling` after each of 4 delegations to check progress, despite the prompt's "don't re-profile to benchmark". With rounds re-sending the whole context, that cost 439k tokens. The behavior appears when the first patch looks insufficient, so prompting alone doesn't stop it. See next step 5c.
+- **`measure_candidate`** (2026-12-01; the supervisor can measure the working tree with the orchestrator's wall-time check, ≤ 2 times per attempt). Same two tests:
+
+  | Test | Version | Supervisor rounds | Supervisor tokens (in) | Worker tokens (in) | Delegations | Measures | Result |
+  |---|---|---|---|---|---|---|---|
+  | `pivot_core_a` | bounded reads | 8 | 73k | 91k | 1 | — | −10.2% |
+  | | + measure_candidate | 11 | 146k | 85k | 2 | +6.7% → +35.4% | **accepted, −36.6%** (review: recommend) |
+  | `reduce_to_frame_a1` | bounded reads | 21 | 439k | 92k | 4 | — | −10.7% |
+  | | + measure_candidate | 13 | 179k | 41k | 2 | +2.6% → +25.5% | **accepted, −22.6%** (review: not_recommended) |
+
+  - **First accepted patches on both tests.** Every one of the 10+ earlier attempts was rejected; pivot never passed ~10%.
+  - **The loop the supervisor wanted, made cheap and directed.** Each run went: delegate → measure (the first idea gave only +2.6% / +6.7%) → one profile to see why → a second, better delegation → measure (+25–35%) → stop. The measurement budget was used exactly; reduce's supervisor tokens fell 59% (439k → 179k).
+  - **Pivot patch** (`de3eed3`): sums integer/bool columns per group with one `np.add.reduceat` instead of `np.nansum` per group. The review called it correct and worth merging, noted that grouping logic is copied from `TypeBlocks.group()`, and suggested a targeted test.
+  - **Reduce patch** (`2872852`): a one-line change making the consolidated 2D array Fortran-ordered. It clears the gate. The review said `not_recommended`: it changes `Frame.values` layout library-wide, likely slows row-wise operations, and makes `view_2d_as_1d` copy, none of which was measured. **This is the advisory review earning its place:** the gate alone would have shipped a risky global change. It's a data point for §16 Q6 (should a `not_recommended` verdict gate?).
+  - Both patches are committed on the scratch workspace's `spinwright/prep` branch.
 - **Earlier model evaluation** (see `notes.txt`) used the single-model design: `anthropic/claude-opus-4-8` and Ollama Cloud models (`kimi-k2.7-code`, `glm-5.2`, `minimax-m3`; `nemotron-3-super` failed on context length). One result was integrated (`test_type_blocks_group_d`). Results exist only in notes and PRs.
 
 ### Done this session (2026-11-30)
@@ -725,12 +753,18 @@ Designed at the outset but not built. Retained as direction, not commitment.
    - A supervisor `refocus` tool.
    - The final focus and chain recorded on each attempt, in `explored`, in the CLI output and in the PR (`**Focus:**` line).
    - `ensure_packages` never installs into a non-venv interpreter.
+10. **Cheaper supervisor iteration:**
+   - Bounded worker reads (`read_source` cap, `read_lines`, focus source in delegations).
+   - `measure_candidate` (≤ 2 per attempt) so the supervisor checks a patch with the real measurement instead of profilers.
 
 ### Before releasing 1.1.0
 
 1. **Mixed-provider smoke run.** Roles on different providers are covered by tests but not run live. Run `spinwright optimize ../spinwright-sf --extraction <stem> --worker-model ollama/glm-5.2`, or an `openrouter/...` worker.
 2. **Live `extract` with the harness review.** It has only been exercised with fakes. Run `spinwright extract ../spinwright-sf --test <nodeid>` and check the verdict in NOTES.md.
-3. **One Action run on a branch of static-frame.** Point the stub at the unreleased ref with `spinwright_install_spec: git+…@main` to confirm the new inputs and per-role output in CI.
+3. **One Action run on static-frame.** `static-frame/.github/workflows/spinwright.yml` is updated (2026-12-01) to track spinwright `main`: `uses: …@main` plus `spinwright_install_spec: git+…@main`. It has the `supervisor_model` / `worker_model` / `model` inputs and forwards all four API-key secrets. Before running it:
+   - push this repo's `main`, since the workflow and the package both come from it;
+   - commit the stub to static-frame's default branch (`workflow_dispatch` workflows must exist there);
+   - make sure `ANTHROPIC_API_KEY` is set as a static-frame repo secret (needed for the default models).
 4. **Optional: a CI job for `pytest -m slow`** (ubuntu/3.14; no keys needed). Watch for wall-time flakiness.
 5. **Release:** tag `v1.1.0` and create the GitHub release; `ci.yml` publishes to PyPI. After that, the stub's `@v1.1.0` and the workflow's `spinwright==1.1.0` resolve.
 
@@ -758,7 +792,15 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
    - The supervisor reached ~33k input tokens per turn by turn 8, mostly from `read_source` output and full diffs.
    - Return only diff stats plus changed hunks after the first delegation, and/or lower `_MAX_DELEGATION_DIFF_CHARS` (20,000).
 5a. ~~**Put the focus source in the brief.**~~ *Done 2026-12-01*, together with automatic descent and `refocus` (§7.2).
-5b. **Bound worker source reads.** Cap `read_source` output for the worker (or add a line-range read). Include the focus source from the brief in the delegation message. See the moving-focus results above.
+5b. ~~**Bound worker source reads.**~~ *Done 2026-12-01:*
+   - `read_source` output in optimization conversations is capped at 8k chars, with a hint.
+   - New `read_lines` tool for both roles.
+   - Each delegation message carries the focus function's source, flagged as possibly stale after an earlier delegation.
+   - The worker prompt says to read only what it edits.
+5c. ~~**Handle the supervisor's urge to iterate.**~~ *`measure_candidate` done 2026-12-01: first accepted patches on both hard tests; supervisor cost on reduce −59%.* The round/token budget and hiding the profilers remain options if runaway loops reappear. Original notes: The supervisor wants feedback on whether a patch clears the gate. When it doesn't get that cheaply, it improvises with profilers and re-sends its whole context each round. Options, roughly in order of preference:
+   - **A real `measure_candidate` tool** (the orchestrator's own wall-time measure vs the baseline, ~seconds), limited to e.g. 2 uses per attempt. Iterating can be legitimate on hard targets (−1.5% → −10.7% here); this makes it cheap and explicit instead of hidden.
+   - **A supervisor round budget** (e.g. `budget.max_supervisor_turns = 15`) and/or token budget per attempt, ending the attempt with whatever diff exists.
+   - **Hiding the profiling tools after the first delegation** (analysis is done; only `git_diff`, `read_*`, `delegate`, `refocus` remain).
 6. **Review: calibrate the verdicts.**
    - Give the reviewer explicit anchors: `recommend` when the gain is ≥ threshold and holds across input scales, with no new private coupling or duplicated paths. `neutral` when it's a modest gain with modest complexity. `not_recommended` when there's a behavior risk, or when the complexity is out of proportion to the gain.
    - Ask it to name the specific input sizes or call patterns where the gain might not hold.

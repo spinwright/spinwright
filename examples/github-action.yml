@@ -16,12 +16,22 @@
 # To target a self-hosted Ollama server instead (no key needed), pass the
 # reusable workflow's `ollama_host` input (see the commented line under `with:`).
 #
+# Models: the supervisor (analysis, delegation, reviews) and the worker
+# (writes code, runs tools) can come from different providers. Leave both
+# blank for the defaults (anthropic/claude-opus-5-5 and
+# anthropic/claude-haiku-5-5), or set `model` to use one spec for both.
+#
 # Customization:
 #   - `uses:` is pinned to a release tag; the workflow at that tag installs
 #     the matching spinwright version from PyPI. Bump the tag to upgrade.
-#   - To run a fork or an unreleased commit, point `uses:` at it and add
-#     `spinwright_install_spec: 'git+https://github.com/<owner>/spinwright.git@<ref>'`
-#     under `with:`.
+#   - To track spinwright's unreleased default branch (or a fork), change
+#     BOTH the `uses:` ref and the installed package so they stay in step:
+#       uses: spinwright/spinwright/.github/workflows/optimize.yml@main
+#       spinwright_install_spec: 'git+https://github.com/spinwright/spinwright.git@main'
+#     (the second line goes under `with:`; see the commented example there).
+#   - Other reusable-workflow inputs you can add under `with:`:
+#     `skip_regression` (default true), `python_version` (default "3.14"),
+#     `ollama_host`, `spinwright_install_spec`.
 
 name: spinwright
 
@@ -75,6 +85,10 @@ jobs:
       always_publish: ${{ inputs.always_publish }}
       # Self-hosted Ollama endpoint; omit to use Ollama Cloud.
       # ollama_host: 'http://10.0.0.5:11434'
+      # Run the full test suite after the loop (slow; off by default in CI).
+      # skip_regression: false
+      # Only when tracking an unreleased ref (see "Customization" above):
+      # spinwright_install_spec: 'git+https://github.com/spinwright/spinwright.git@main'
     secrets:
       # Forward all four. Only the ones matching your chosen models must be
       # set as repository secrets. Ollama Cloud (the default for ollama/)

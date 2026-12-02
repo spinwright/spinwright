@@ -557,3 +557,54 @@ def test_supervisor_refocus_becomes_the_attempt_focus(tmp_path: Path):
     assert result.focus_chain == ["sum_squares (refocus)"]
     assert not result.accepted  # no edits
     assert not client.messages.responses
+
+
+@pytest.mark.slow
+def test_supervisor_measure_candidate_and_limit(tmp_path: Path):
+    """measure_candidate reports the improvement of the current tree against
+    the attempt's baseline; calls beyond max_candidate_measures error out."""
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = cfg_mod.from_dict(
+        {
+            "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
+            "budget": {"max_extraction_turns": 8, "max_candidate_measures": 1},
+        }
+    )
+    target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
+    client = FakeClient()
+    client.messages.queue(
+        tool_turn("delegate_to_worker", {"task": "remove the sleep"}, tool_id="d1"),
+        tool_turn(
+            "edit_file",
+            {
+                "path": target_file,
+                "old_string": _FAST_TARGET_REPLACEMENT[0],
+                "new_string": _FAST_TARGET_REPLACEMENT[1],
+            },
+            tool_id="e1",
+        ),
+        text_turn("removed it"),
+        tool_turn("measure_candidate", {}, tool_id="m1"),
+        tool_turn("measure_candidate", {}, tool_id="m2"),
+        text_turn("good enough"),
+        *review_turns("recommend"),
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    first = json.loads(
+        client.messages.calls[4]["messages"][-1]["content"][0]["content"]
+    )
+    assert first["verify_passed"] is True
+    assert float(first["improvement"].rstrip("%")) > 20
+    assert first["measures_remaining"] == 0
+    second = json.loads(
+        client.messages.calls[5]["messages"][-1]["content"][0]["content"]
+    )
+    assert "measurement limit reached" in second["error"]
+    assert len(result.candidate_measures) == 1  # over-limit calls aren't recorded
+    assert result.accepted
+    assert not client.messages.responses

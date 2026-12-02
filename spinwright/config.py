@@ -52,6 +52,7 @@ class BudgetConfig:
     max_extraction_turns: int = 100  # turn cap per conversation (any role)
     max_worker_delegations: int = 4  # delegate_to_worker calls per attempt
     max_worker_turns: int = 20  # model rounds per delegated worker conversation
+    max_candidate_measures: int = 2  # supervisor measure_candidate calls per attempt
     max_extraction_revisions: int = 1  # worker revisions after supervisor review
 
 

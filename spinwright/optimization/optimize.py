@@ -72,6 +72,8 @@ class OptimizationResult:
     # "_prepare_items (88% of its caller's time)"].
     focus: FocusHint | None = None
     focus_chain: list[str] = field(default_factory=list)
+    # Results of the supervisor's measure_candidate calls (in order).
+    candidate_measures: list[dict] = field(default_factory=list)
 
 
 def optimize_once(
@@ -157,6 +159,9 @@ def optimize_once(
     # Labels of the focus path: the orchestrator's pick, any automatic
     # descent, and any supervisor refocus (the last entry is the final focus).
     focus_chain: list[str] = []
+    # Source of the current focus (from the focus analysis), passed to each
+    # worker delegation so the worker doesn't have to read it again.
+    focus_source: tuple[str, str] | None = None  # (location, source)
     max_delegations = config.budget.max_worker_delegations
     max_worker_turns = config.budget.max_worker_turns
 
@@ -179,6 +184,8 @@ def optimize_once(
                 extraction_path=extraction_path,
                 focus_hint=focus_hint,
                 task=args["task"],
+                focus_source=focus_source,
+                source_may_be_stale=n > 0,
             ),
             tools=worker_tools,
             max_turns=max_worker_turns,
@@ -203,7 +210,7 @@ def optimize_once(
     def _refocus(args: dict) -> dict:
         """``refocus`` handler: full analysis of a new target, which becomes
         the attempt's focus (for the worker's tasks and the record)."""
-        nonlocal focus_hint
+        nonlocal focus_hint, focus_source
         target = args["qualname"]
         emit(f"supervisor refocusing on {target}…")
         fa = brief_mod.analyze_focus(
@@ -212,11 +219,63 @@ def optimize_once(
         if fa.focus is None:
             return {"error": f"could not analyze {target!r} (not called by run()?)"}
         focus_hint = fa.focus
+        focus_source = (fa.source_location, fa.source) if fa.source else None
         focus_chain.append(f"{fa.chain[0]} (refocus)")
         return {"focus": fa.focus.qualname or fa.focus.funcname, "analysis": fa.text}
 
+    candidate_measures: list[dict] = []
+    max_measures = config.budget.max_candidate_measures
+
+    def _measure_candidate(args: dict) -> dict:
+        """``measure_candidate`` handler: the orchestrator's wall-time
+        measurement of the current working tree vs this attempt's baseline."""
+        if len(candidate_measures) >= max_measures:
+            return {
+                "error": f"measurement limit reached ({max_measures}); decide "
+                "with what you have and end your turn."
+            }
+        emit(
+            f"supervisor measuring the candidate "
+            f"({len(candidate_measures) + 1}/{max_measures})…"
+        )
+        try:
+            wt, vr = walltime.measure(
+                venv_python, extraction_path, repeats=repeats, cwd=ws.repo_dir
+            )
+        except DriverError as e:
+            result = {
+                "error": "the harness crashed with the current changes: "
+                + (e.stderr or e.stdout or "")[-800:]
+            }
+        else:
+            rel = _relative_walltime_improvement(baseline_wt, wt)
+            result = {
+                "baseline_median_us": round(baseline_wt.median_seconds * 1e6, 2),
+                "candidate_median_us": round(wt.median_seconds * 1e6, 2),
+                "improvement": f"{rel:+.1%}" if rel is not None else None,
+                "threshold": f"{threshold:.0%}",
+                "verify_passed": vr.passed,
+                "peak_memory_bytes": {
+                    "baseline": baseline_wt.peak_memory_bytes,
+                    "candidate": wt.peak_memory_bytes,
+                },
+            }
+            if not vr.passed:
+                result["verify_error"] = (vr.error or "")[-800:]
+            if primary_metric == "callgrind_instructions":
+                result["note"] = (
+                    "The gate uses Callgrind instructions, which this quick "
+                    "wall-time check doesn't measure; they usually move together."
+                )
+        candidate_measures.append(result)
+        result["measures_remaining"] = max_measures - len(candidate_measures)
+        return result
+
     supervisor_tools = registry.build_supervisor_tools(
-        delegate=_delegate, refocus=_refocus, **worker_kwargs
+        delegate=_delegate,
+        refocus=_refocus,
+        measure=_measure_candidate,
+        **worker_kwargs,
     )
     system_prompt = _build_system_prompt(
         threshold=threshold,
@@ -225,6 +284,7 @@ def optimize_once(
         tools=supervisor_tools,
         max_delegations=max_delegations,
         max_worker_turns=max_worker_turns,
+        max_measures=max_measures,
     )
     focus_brief = None
     if focus_hint is not None:
@@ -243,6 +303,8 @@ def optimize_once(
             if len(fa.chain) > 1:
                 emit("focus descended: " + " → ".join(fa.chain))
             focus_hint = fa.focus
+            if fa.source:
+                focus_source = (fa.source_location, fa.source)
     user_message = _build_user_message(
         extraction_path=extraction_path,
         baseline_wt=baseline_wt,
@@ -318,6 +380,7 @@ def optimize_once(
             worker_conversations=worker_conversations,
             focus=focus_hint,
             focus_chain=focus_chain,
+            candidate_measures=candidate_measures,
             extraction_path=extraction_path,
         )
 
@@ -359,6 +422,7 @@ def optimize_once(
             worker_conversations=worker_conversations,
             focus=focus_hint,
             focus_chain=focus_chain,
+            candidate_measures=candidate_measures,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
         )
@@ -389,6 +453,7 @@ def optimize_once(
             worker_conversations=worker_conversations,
             focus=focus_hint,
             focus_chain=focus_chain,
+            candidate_measures=candidate_measures,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
         )
@@ -422,6 +487,7 @@ def optimize_once(
             worker_conversations=worker_conversations,
             focus=focus_hint,
             focus_chain=focus_chain,
+            candidate_measures=candidate_measures,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
             review=patch_review,
@@ -455,6 +521,7 @@ def optimize_once(
         worker_conversations=worker_conversations,
         focus=focus_hint,
         focus_chain=focus_chain,
+        candidate_measures=candidate_measures,
         extraction_path=extraction_path,
         review=patch_review,
     )
@@ -635,10 +702,13 @@ caller where a batched or cached fix belongs, or to a different hot callee,
 call `refocus` (one call returns the full analysis of the new target). For
 narrower detail use `profile_lines` (line hot spots in a function),
 `call_graph` (callers/callees), and `profile_sampling` when the code is many
-small calls or NumPy/C-heavy (cProfile's overhead distorts both). Don't re-profile repeatedly to benchmark
-candidate patches: the orchestrator measures the final diff precisely. Profile
-only to locate work, and keep tool calls few, since each round re-sends the
-whole conversation.
+small calls or NumPy/C-heavy (cProfile's overhead distorts both). Profile
+only to locate work. To check whether a candidate patch is good enough, call
+`measure_candidate` (at most {max_measures} times): it runs the orchestrator's
+own wall-time measurement of the current tree against this attempt's
+baseline and reports the improvement vs the {threshold:.0%} threshold and
+whether verify() passes. Never use the profilers to estimate a patch's gain.
+Keep tool calls few, since each round re-sends the whole conversation.
 
 Tools available (each tool's full JSON Schema is sent alongside this prompt):
 {tools_section}
@@ -688,6 +758,10 @@ Rules:
   git_revert_all) before ending the turn.
 - Use `run_python` only to check a specific behavior you're unsure about
   (e.g. an edge case named in the task), not for timing.
+- Read only what you need to make the edit: the focus function's source is
+  in the task message when available. Use `read_source` for a specific
+  function or method (not a whole class or module), and `read_lines` for a
+  range of a large file. Everything you read is re-sent on every later round.
 """
 
 
@@ -701,7 +775,12 @@ def _build_worker_system_prompt(
 
 
 def _build_worker_message(
-    *, extraction_path: Path, focus_hint: FocusHint | None, task: str
+    *,
+    extraction_path: Path,
+    focus_hint: FocusHint | None,
+    task: str,
+    focus_source: tuple[str, str] | None = None,
+    source_may_be_stale: bool = False,
 ) -> str:
     lines = [f"Extraction harness (measured by the orchestrator): `{extraction_path}`"]
     if focus_hint is not None:
@@ -709,6 +788,21 @@ def _build_worker_message(
         lines.append(
             f"Profiled focus: `{label}` ({focus_hint.filename}:{focus_hint.lineno})"
         )
+    if focus_source is not None:
+        loc, src = focus_source
+        note = (
+            "as of the start of this attempt. Earlier delegations may have "
+            "edited it, so check git_diff (or re-read it) before editing"
+            if source_may_be_stale
+            else "no need to read_source it again"
+        )
+        lines += [
+            "",
+            f"Source of the focus function ({loc}); {note}:",
+            "```python",
+            src.rstrip(),
+            "```",
+        ]
     lines += ["", "Task from the supervisor:", task]
     return "\n".join(lines)
 
@@ -721,6 +815,7 @@ def _build_system_prompt(
     tools: list[ToolDefinition],
     max_delegations: int = 4,
     max_worker_turns: int = 20,
+    max_measures: int = 2,
 ) -> str:
     label = _metric_label(primary_metric)
     note = (
@@ -737,6 +832,7 @@ def _build_system_prompt(
         tools_section=_format_tools_section(tools),
         max_delegations=max_delegations,
         max_worker_turns=max_worker_turns,
+        max_measures=max_measures,
     )
     if focus_hint is not None:
         base += (

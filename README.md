@@ -170,7 +170,9 @@ chain, the final function's callers/callees, hottest lines and source. Then
 it runs the supervisor, which starts from the brief and can dig deeper with
 read-only analysis tools: cProfile, `profile_lines` (line_profiler),
 `call_graph`, `profile_sampling` (pyinstrument), and `refocus` to move the
-focus elsewhere with one call. It decides on ONE optimization, and hands the implementation
+focus elsewhere with one call. To check a delegated patch before finishing, it
+can call `measure_candidate` (spinwright's own wall-time measurement against
+the baseline, at most `budget.max_candidate_measures` times, default 2). It decides on ONE optimization, and hands the implementation
 to the worker with `delegate_to_worker`. The worker edits files (existing or
 new modules) and sanity-checks, and the supervisor inspects the returned diff,
 delegating fixes if needed (at most `budget.max_worker_delegations`, default
@@ -279,6 +281,7 @@ max_patches_proposed = 1     # optimization iterations per `run`
 max_extraction_turns = 100   # turn cap per LLM conversation (any role)
 max_worker_delegations = 4   # delegate_to_worker calls per attempt
 max_worker_turns = 20        # model rounds per delegated worker conversation
+max_candidate_measures = 2   # supervisor measure_candidate calls per attempt
 max_extraction_revisions = 1 # worker revisions after the supervisor's harness review
 max_wall_clock_minutes = 15
 tokens_per_run = 2_000_000
