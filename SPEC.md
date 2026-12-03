@@ -504,9 +504,12 @@ The reusable GitHub workflow uses `local` mode and does the push/PR itself (§12
 Last step on the branch before the PR is built, when there is something to publish (a surviving patch or a review commit): `spinwright run` runs `--format-command` (or `[pr] format_command`).
 - **Defaults:** the generic choice is `ruff format`, which is the GitHub Action's default. Repos with their own entry point should use it instead (static-frame: `nox -s format`). The CLI and config default is empty: local runs opt in.
 - **Where it runs:** in the workspace repo, with the workspace venv's `bin` first on `PATH` and `VIRTUAL_ENV` set, so project tools installed by `prep` (`requirements`, `extras`) resolve.
-- **What it keeps:** only changes to files spinwright's commits touched in this run, i.e. `git diff --name-only <HEAD at start>..HEAD`. Changes the formatter makes elsewhere are reverted, so an unformatted repo doesn't bloat the PR. The kept changes are committed as `spinwright: format (<command>)`.
+- **How it runs:** through a shell, so steps can be chained (`ruff check --fix --exit-zero && nox -s format`).
+- **What it keeps:** only changes to files spinwright's commits touched since the unchanged code (§6.3): this run's patches *and* the extraction harness, which is committed before the run starts. That is `git diff --name-only <unchanged>..HEAD`. Changes the formatter makes elsewhere are reverted, so an unformatted repo doesn't bloat the PR. The kept changes are committed as `spinwright: format (<command>)`.
 - **Failures:** a non-zero exit, a missing command or a timeout (600 s) reverts any partial changes and is reported in the log and `run_summary.json` (`metadata.format`). It never blocks the PR.
-- **Static-frame:** its stub overrides the default with `format_command: 'nox -s format'`, which runs `ruff check --select I --fix` and `ruff format`. That fixes, for example, the out-of-order imports patches tend to add.
+- **Static-frame:** its stub overrides the default with `format_command: 'ruff check --fix --exit-zero && nox -s format'`.
+  - **Why the lint fix:** `nox -s format` covers only import sorting and `ruff format`. On review PR #1213, static-frame's CI (`nox -s quality`, i.e. a full `ruff check`) then failed on two auto-fixable lint errors: `PLC1802` (`if len(x):`) in the patch and `RUF100` (an unused `noqa`) in the harness. The harness was also outside the step's original scope.
+  - **`--exit-zero`:** lint errors that can't be auto-fixed don't fail the step.
 
 ## 11. CLI
 

@@ -14,6 +14,7 @@ from spinwright.cli._models import build_roles
 from spinwright.llm import factory as factory_mod
 from spinwright.llm.providers.base import Provider
 from spinwright.optimization import loop as loop_mod
+from spinwright.optimization import reference as reference_mod
 from spinwright.optimization import regression as regression_mod
 from spinwright.pr import builder as pr_builder
 from spinwright.pr import publish as pr_publish
@@ -262,7 +263,8 @@ def run(
     do_publish = surviving_patches > 0 or bool(review_attempts)
 
     # Last step on the branch: the target repo's own formatter, limited to
-    # the files spinwright changed in this run (ws.base_sha is HEAD at start).
+    # the files spinwright changed since the unchanged code: this run's
+    # patches and the extraction harness (committed before the run started).
     format_command = (
         args.format_command
         if getattr(args, "format_command", None) is not None
@@ -271,7 +273,8 @@ def run(
     fmt: format_mod.FormatResult | None = None
     if do_publish and format_command.strip():
         _progress(f"formatting changed files: {format_command}")
-        fmt = format_mod.run_format(ws, format_command, since=ws.base_sha)
+        since = reference_mod.unchanged_commit(ws.repo_dir) or ws.base_sha
+        fmt = format_mod.run_format(ws, format_command, since=since)
         _print_format_summary(fmt)
 
     # PR assembly + publish

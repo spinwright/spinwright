@@ -1,15 +1,17 @@
 """Run the target repo's own formatter after patches are integrated.
 
-Patches written by the worker may not match the project's style (import
-order, line wrapping). After the loop, the regression check and any
-``--always-publish`` review commit, ``spinwright run`` can run a configured
-command (e.g. ``nox -s format``) in the workspace repo with the workspace
-venv first on ``PATH``, so project tools (nox, ruff, ...) installed by
-``prep`` resolve.
+Patches and harnesses written by the worker may not match the project's
+style (import order, line wrapping, lint rules). After the loop, the
+regression check and any ``--always-publish`` review commit, ``spinwright
+run`` can run a configured shell command (e.g. ``ruff format``, or
+``ruff check --fix --exit-zero && nox -s format``) in the workspace repo
+with the workspace venv first on ``PATH``, so project tools (nox, ruff, ...)
+installed by ``prep`` resolve.
 
-Only the files spinwright's commits touched in this run are kept: if the
-repo isn't fully formatted already, changes the formatter makes elsewhere
-are reverted so the PR stays limited to spinwright's work. The result is
+Only the files spinwright's commits touched (patches and the extraction
+harness, i.e. everything since the unchanged code) are kept: if the repo
+isn't fully formatted already, changes the formatter makes elsewhere are
+reverted so the PR stays limited to spinwright's work. The result is
 one extra commit. Formatting never blocks publishing: on failure any
 partial changes are reverted and the reason is reported.
 """
@@ -17,7 +19,6 @@ partial changes are reverted and the reason is reported.
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,8 +61,9 @@ def run_format(
     since: str,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> FormatResult:
-    """Run ``command`` in ``ws.repo_dir`` and commit the formatting of files
-    changed between ``since`` and HEAD (spinwright's commits in this run)."""
+    """Run the shell ``command`` in ``ws.repo_dir`` and commit the
+    formatting of files changed between ``since`` and HEAD (spinwright's
+    commits). A shell runs it so steps can be chained with ``&&``."""
     result = FormatResult(command=command)
     repo = ws.repo_dir
     ours = {
@@ -80,7 +82,8 @@ def run_format(
     env["VIRTUAL_ENV"] = str(ws.venv_dir)
     try:
         proc = subprocess.run(
-            shlex.split(command),
+            command,
+            shell=True,
             cwd=repo,
             env=env,
             capture_output=True,

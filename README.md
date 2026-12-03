@@ -232,8 +232,10 @@ most-improved unaccepted attempt is committed so you can see what the model
 tried (handy when comparing models).
 
 `--format-command 'ruff format'` (or `[pr] format_command`) runs a
-formatter as the last step before the PR, with the workspace venv on `PATH`
-(use the repo's own entry point if it has one, e.g. `nox -s format`). The
+formatter as the last step before the PR, through a shell with the workspace
+venv on `PATH` (use the repo's own entry point if it has one; steps can be
+chained, e.g. `ruff check --fix --exit-zero && nox -s format`). It covers the
+run's patches and its extraction harness. The
 GitHub Action defaults to `ruff format`; local runs opt in. Formatting of the files spinwright changed is committed; anything
 else the formatter touches is reverted, and a failure doesn't block the PR.
 

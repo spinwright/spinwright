@@ -83,10 +83,19 @@ def test_failure_reverts_and_reports(tmp_path: Path):
 def test_missing_command_and_nothing_to_format(tmp_path: Path):
     ws = _ws(tmp_path)
     r = format_mod.run_format(ws, "no-such-formatter-xyz", since=ws.base_sha)
-    assert not r.ran and "could not run" in r.error
+    assert r.commit_sha is None and "exited 127" in r.error  # shell: not found
     head = _git(ws.repo_dir, "rev-parse", "HEAD")
     r = format_mod.run_format(ws, "myfmt", since=head)
     assert "nothing to format" in r.error
+
+
+def test_chained_commands_run_through_a_shell(tmp_path: Path):
+    """e.g. 'ruff check --fix --exit-zero && nox -s format'."""
+    ws = _ws(tmp_path)
+    r = format_mod.run_format(ws, "myfmt && myfmt", since=ws.base_sha)
+    assert r.error is None and r.formatted_paths == ["pkg/a.py"]
+    r = format_mod.run_format(ws, "myfmt 2 && myfmt", since=ws.base_sha)
+    assert "exited 2" in r.error  # the chain stops at the failing step
 
 
 def test_run_cli_accepts_format_command():
