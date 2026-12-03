@@ -846,6 +846,16 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
   - **Iteration 2: no edits** (119k tokens), so the stacked gate wasn't exercised live.
     - Iteration 2 picked `_prepare_items`, but the descent led back to `Frame._axis_group_iloc_items`, iteration 1's final focus.
     - **Possible follow-up:** stop the descent at an already-explored function.
+- **Descent fix and first live stacked gate:** same setup as the run above, again from the unchanged code. The focus descent now stops before functions that earlier iterations of the run worked on (`analyze_focus(avoid=...)`).
+  - **Iteration 1: accepted, −61.2%**, review `recommend`, 81k tokens. It found the radix-sort idea again: `argsort_stable_narrow` in `util.py`.
+  - **Iteration 2:**
+    - **Descent:** it stopped at `Frame._axis_group_loc_items`, as intended.
+    - **Outcome: accepted, −14.4% step, −67.5% vs unchanged code**, the first live use of the stacked gate. Commit message: `(-14% median walltime; -67% vs unchanged code)`.
+    - **The patch:** for `as_array=True` grouping, it splits `TypeBlocks.sort_ordering` out of `sort`, takes the values once in sorted order, and serves the groups as views. It adds about 30 lines in `_axis_group_iloc_items`.
+    - **Review: neutral.** Peak memory +9%. It adds a second sorted path with its own label rebuilding, and the review asked for tests of multi-key axis=1 grouping.
+    - **Cost:** 288k tokens (worker 132k).
+  - **Total:** 369k tokens, 273 s; median 5,408 → 1,760 µs.
+  - **Takeaway:** the stacked rule let in a complementary patch that's real but modest. The review's `neutral` verdict is exactly the input for the review-gating decision (next step 3).
 - **Scratch workspace reset (2026-12-02):** the code in `../spinwright-sf/repo` is back to upstream `0b1e2fc`. The reset is one spinwright-authored commit, `2dabc0d`, made by checking out every non-corpus path that differed from `0b1e2fc`. The extraction harnesses in `spinwright/` stay. Before each eval run, reset the same way: `git checkout <unchanged> -- <changed code paths>`, then commit with `spinwright@localhost`.
 
 
