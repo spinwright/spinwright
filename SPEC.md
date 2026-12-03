@@ -578,7 +578,12 @@ The example stub exposes `test`, `test_path`, `requirements`, `extras`, `supervi
 
 1. Checkout target repo (`fetch-depth: 0`).
 2. Set up Python (`python_version`).
-3. `apt-get install valgrind` (so the gate is Callgrind, not noisy wall time).
+3. Install valgrind, so the gate is Callgrind rather than noisy wall time.
+   - **Cached:** valgrind's `.deb`s are cached with `actions/cache/restore` and `actions/cache/save` (v6). A warm run installs them with `dpkg -i`, skipping `apt-get update` and the mirror downloads.
+   - **Cache key:** OS, architecture, `ImageOS`, and the runner's exact `libc6` version, because valgrind's `libc6-dbg` dependency must match it.
+   - **Fallback:** a miss, or a `dpkg` failure, falls back to `apt-get install --no-install-recommends valgrind`, which skips `gdb`, and repopulates the cache.
+   - **Saved right after install**, not in the job's post step, which only runs when the whole job succeeds.
+   - **Speed-up:** the man-db trigger is disabled.
 4. `pip install <spinwright_install_spec>`.
 5. Write `/tmp/spinwright.toml`: `[pr] mode="local"`, `base_branch=<repo default branch>`, `branch_prefix="spinwright/"`; `[corpus] dir="spinwright"`; `[test_selection] slow_threshold_seconds=0.05`.
 6. `spinwright prep $GITHUB_WORKSPACE --workspace /tmp/sw-ws` (+ requirements/extras).

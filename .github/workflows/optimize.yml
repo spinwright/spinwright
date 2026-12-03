@@ -167,10 +167,48 @@ jobs:
         with:
           python-version: ${{ inputs.python_version }}
 
+      # valgrind's .debs are cached so a warm run skips `apt-get update` and
+      # the mirror downloads (the slow part). The key includes the runner's
+      # exact libc6 version because valgrind depends on libc6-dbg, which must
+      # match it exactly; a runner-image libc6 bump simply starts a new cache.
+      - name: Valgrind cache key
+        id: valgrind-key
+        run: |
+          echo "key=valgrind-${{ runner.os }}-${{ runner.arch }}-${ImageOS:-unknown}-libc6-$(dpkg-query -W -f='${Version}' libc6)-v1" >> "$GITHUB_OUTPUT"
+
+      - name: Restore valgrind packages
+        id: valgrind-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/valgrind-debs
+          key: ${{ steps.valgrind-key.outputs.key }}
+
       - name: Install valgrind (for Linux Callgrind gate)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y valgrind
+          # Skip the man-db trigger, which is slow on hosted runners.
+          sudo rm -f /var/lib/man-db/auto-update
+          if ls ~/valgrind-debs/*.deb >/dev/null 2>&1 \
+              && sudo dpkg -i ~/valgrind-debs/*.deb; then
+            echo "valgrind installed from cache"
+          else
+            # Cache miss, or the cached .debs no longer fit the image.
+            sudo apt-get update
+            sudo apt-get clean
+            # Recommends (gdb etc.) aren't needed for Callgrind.
+            sudo apt-get install -y --no-install-recommends valgrind
+            mkdir -p ~/valgrind-debs
+            cp /var/cache/apt/archives/*.deb ~/valgrind-debs/ 2>/dev/null || true
+          fi
+          valgrind --version
+
+      # Saved right away (not in the job's post step, which only runs when
+      # the whole job succeeds), so a run that fails later still warms it.
+      - name: Save valgrind packages
+        if: steps.valgrind-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/valgrind-debs
+          key: ${{ steps.valgrind-key.outputs.key }}
 
       - name: Install spinwright
         run: |
