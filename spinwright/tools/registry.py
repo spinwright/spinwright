@@ -311,8 +311,13 @@ def _build_analysis_tools(
         )
 
     def _call_graph(args: dict) -> dict:
-        return analysis.call_graph(
-            venv_python, extraction_path, args["qualname"], cwd=repo_dir
+        min_percent = min(max(float(args.get("min_percent", 0.5)), 0.05), 20.0)
+        return analysis.call_tree(
+            venv_python,
+            extraction_path,
+            args.get("qualname") or "",
+            cwd=repo_dir,
+            node_threshold=min_percent / 100,
         )
 
     def _profile_sampling(args: dict) -> dict:
@@ -354,15 +359,33 @@ def _build_analysis_tools(
         ToolDefinition(
             name="call_graph",
             description=(
-                "Callers and callees of ONE function (cProfile): who calls it "
-                "and how often, and where its time goes (including NumPy/C "
-                "callees). Use it to find a fix higher up the call chain, e.g. "
-                "a caller invoking it in a loop that could batch."
+                "The deep call graph (cProfile, like gprof2dot) as an indented "
+                "tree: every function above a time threshold, with % of run()'s "
+                "time through each call edge, call counts, and self time per "
+                "function, plus a 'most self time' summary. Omit `qualname` "
+                "for the whole run (start here to see bottlenecks several "
+                "levels below the focus); pass one to see the tree below that "
+                "function. Each line's [id] function can be passed (as "
+                "'path:LINE:funcname' from its label) to profile_lines or "
+                "refocus."
             ),
             input_schema={
                 "type": "object",
-                "properties": {"qualname": qualname_schema},
-                "required": ["qualname"],
+                "properties": {
+                    "qualname": {
+                        **qualname_schema,
+                        "description": (
+                            "Optional root function (dotted name or "
+                            "'path/to/file.py:LINE:funcname'); omit for run()."
+                        ),
+                    },
+                    "min_percent": {
+                        "type": "number",
+                        "description": (
+                            "Hide functions under this % of run()'s time (default 0.5)."
+                        ),
+                    },
+                },
                 "additionalProperties": False,
             },
             handler=_call_graph,

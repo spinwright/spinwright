@@ -19,19 +19,8 @@ import traceback
 import _sw_common
 
 
-def _target_key(target: str):
-    loc = _sw_common.parse_location(target)
-    if loc is not None:
-        return loc
-    code = _sw_common.resolve_function(target).__code__
-    return (code.co_filename, code.co_firstlineno, code.co_name)
-
-
-def _label(key) -> str:
-    filename, lineno, funcname = key
-    if filename == "~":  # builtins / C functions
-        return funcname
-    return f"{funcname} ({_sw_common.short_path(filename)}:{lineno})"
+_target_key = _sw_common.pstats_key
+_label = _sw_common.pstats_label
 
 
 def main() -> int:

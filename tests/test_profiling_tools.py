@@ -117,6 +117,151 @@ def test_call_graph_reports_callers_and_callees(toy):
     assert g["callees"][0]["calls"] == 20 * g["iterations"]
 
 
+_DEEP_PKG = """
+def leaf_loop(n):
+    total = 0
+    for i in range(n):
+        total += i * i
+    return total
+
+
+def helper(n):
+    return leaf_loop(n) + leaf_loop(n // 2)
+
+
+def mid_a(n):
+    return helper(n * 3)
+
+
+def mid_b(n):
+    return helper(n)
+
+
+def tiny():
+    return 1
+
+
+def fact(n):
+    return 1 if n <= 1 else n * fact(n - 1)
+
+
+def top(n):
+    return mid_a(n) + mid_b(n) + tiny() + fact(30)
+"""
+
+_DEEP_HARNESS = """
+from deeppkg import top
+
+def setup():
+    return {}
+
+def run(state):
+    state["out"] = top(3000)
+
+def verify(state):
+    assert state["out"] > 0
+"""
+
+
+@pytest.fixture
+def deep(tmp_path: Path) -> tuple[Path, Path]:
+    pkg = tmp_path / "deeppkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(textwrap.dedent(_DEEP_PKG).lstrip("\n"))
+    harness = tmp_path / "harness.py"
+    harness.write_text(textwrap.dedent(_DEEP_HARNESS).lstrip("\n"))
+    return tmp_path, harness
+
+
+def _tree_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if "%" in ln and "×" in ln]
+
+
+def test_call_tree_shows_the_whole_run_several_levels_deep(deep):
+    """run → top → mid_a/mid_b → helper → leaf_loop: helper is shared, so
+    it is expanded once (under mid_a, its bigger caller) and referenced from
+    mid_b; leaf_loop, four levels down, has the most self time."""
+    repo, harness = deep
+    r = analysis.call_tree(PY, harness, cwd=repo, iterations=20)
+    assert "error" not in r, r
+    text = r["text"]
+    assert text.startswith("Call graph of run() over 20 calls")
+    lines = _tree_lines(text)
+    assert lines[0].startswith("100.0%") and "[1] run (harness.py:" in lines[0]
+
+    def line_with(s: str) -> str:
+        return next(ln for ln in lines if s in ln)
+
+    def depth(ln: str) -> int:  # column where the [id] / → starts
+        return min(i for i in (ln.find("["), ln.find("→")) if i >= 0)
+
+    mid_a = line_with("] mid_a (")
+    helper = line_with("] helper (deeppkg/__init__.py:")
+    leaf = line_with("] leaf_loop (deeppkg/__init__.py:")
+    assert lines.index(mid_a) < lines.index(helper) < lines.index(leaf)
+    assert depth(mid_a) < depth(helper) < depth(leaf)
+    assert "(total" in helper and "2 callers" in helper
+    helper_id = helper.split("[", 1)[1].split("]", 1)[0]
+    assert f"→ [{helper_id}] helper" in text  # referenced from mid_b
+    assert sum("] helper (" in ln for ln in lines) == 1  # expanded once
+    assert "Most self time: leaf_loop" in text
+    # Recursion terminates (fact calls itself) and tiny is below 0.5%.
+    assert "] tiny (" not in text
+    assert r["nodes"] >= 6 and r["omitted"] >= 0
+
+
+def test_call_tree_rooted_at_a_function_and_by_relative_location(deep):
+    repo, harness = deep
+    r = analysis.call_tree(PY, harness, "deeppkg.mid_b", cwd=repo, iterations=20)
+    assert "error" not in r, r
+    assert r["text"].startswith("Call graph from mid_b (deeppkg/__init__.py:")
+    assert "whole-run figures" in r["text"]
+    assert "] mid_a (" not in r["text"]
+    # Relative file:line:func locations (as the labels print them) resolve.
+    src = repo / "deeppkg" / "__init__.py"
+    loc = f"deeppkg/__init__.py:{_line_of(src, 'def helper')}:helper"
+    r2 = analysis.call_tree(PY, harness, loc, cwd=repo, iterations=20)
+    assert r2["text"].startswith("Call graph from helper (deeppkg/__init__.py:")
+
+
+def test_call_tree_thresholds_and_caps(deep):
+    repo, harness = deep
+    full = analysis.call_tree(PY, harness, cwd=repo, iterations=20)
+    coarse = analysis.call_tree(
+        PY, harness, cwd=repo, iterations=20, node_threshold=0.5
+    )
+    assert coarse["nodes"] < full["nodes"]
+    capped = analysis.call_tree(PY, harness, cwd=repo, iterations=20, max_nodes=3)
+    assert capped["nodes"] == 3 and capped["omitted"] > 0
+    assert "more functions omitted" in capped["text"]
+    short = analysis.call_tree(PY, harness, cwd=repo, iterations=20, max_chars=600)
+    assert "more functions omitted" in short["text"]
+
+
+def test_call_tree_errors_are_returned(deep):
+    repo, harness = deep
+    r = analysis.call_tree(PY, harness, "deeppkg.nope", cwd=repo, iterations=5)
+    assert "error" in r
+
+
+def test_call_graph_tool_defaults_to_the_whole_run(deep):
+    repo, harness = deep
+    tools = {
+        t.name: t
+        for t in registry.build_supervisor_tools(
+            delegate=dict,
+            workspace_root=repo,
+            repo_dir=repo,
+            venv_python=PY,
+            extraction_path=harness,
+        )
+    }
+    out = tools["call_graph"].handler({})
+    assert out["text"].startswith("Call graph of run()")
+    assert "] leaf_loop (" in out["text"]
+    assert "qualname" not in tools["call_graph"].input_schema.get("required", [])
+
+
 def test_sampling_profile_tree_mentions_hot_function(toy):
     repo, harness = toy
     r = analysis.sampling_profile(PY, harness, cwd=repo, seconds=0.5)
@@ -159,7 +304,9 @@ def test_focus_no_descent_when_disabled(toy):
     )
     assert a.focus.funcname == "outer" and a.chain == ["outer"]
     assert "Focus descended" not in a.text
-    assert "Callees (by cumtime):" in a.text and "slow_sum" in a.text
+    # The deep call tree below the focus, rooted at outer.
+    assert "Call graph from outer (toypkg/__init__.py:" in a.text
+    assert "[2] slow_sum (toypkg/__init__.py:1)" in a.text
     assert "out += slow_sum(range(200))" in a.text
 
 

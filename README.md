@@ -166,10 +166,11 @@ Picks a focus (the hottest in-repo function, as `run` does; `--no-focus`
 skips this) and measures the baseline. If one in-repo callee dominates the
 focus (≥ 70% of its time), the focus moves down to it, repeatedly, so thin
 wrappers are skipped. It then computes a short **focus brief**: the descent
-chain, the final function's callers/callees, hottest lines and source. Then
+chain, the call tree below the final function, its hottest lines and source. Then
 it runs the supervisor, which starts from the brief and can dig deeper with
 read-only analysis tools: cProfile, `profile_lines` (line_profiler),
-`call_graph`, `profile_sampling` (pyinstrument), and `refocus` to move the
+`call_graph` (the deep call tree of the whole run or one function, with
+time per call edge, like gprof2dot), `profile_sampling` (pyinstrument), and `refocus` to move the
 focus elsewhere with one call. To check a delegated patch before finishing, it
 can call `measure_candidate` (spinwright's own wall-time measurement against
 the baseline, at most `budget.max_candidate_measures` times, default 2). It decides on ONE optimization, and hands the implementation

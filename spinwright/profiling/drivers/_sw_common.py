@@ -67,13 +67,19 @@ def find_function_at(filename: str, lineno: int, funcname: str):
     """Find the live function object whose code starts at ``filename:lineno``
     with name ``funcname`` (methods and nested functions included). The
     target module must already be imported."""
+    # Tool output shows short paths (repo-relative, or from site-packages/
+    # onward), so a relative ``filename`` matches as a path suffix.
+    suffix = None if os.path.isabs(filename) else os.sep + filename.lstrip(os.sep)
     for obj in gc.get_objects():
         if inspect.isfunction(obj):
             code = obj.__code__
             if (
                 code.co_firstlineno == lineno
                 and code.co_name == funcname
-                and code.co_filename == filename
+                and (
+                    code.co_filename == filename
+                    or (suffix is not None and code.co_filename.endswith(suffix))
+                )
             ):
                 return obj
     raise LookupError(f"no loaded function {funcname} at {filename}:{lineno}")
@@ -128,3 +134,24 @@ def in_repo(path: str) -> bool:
     """True if ``path`` is under the working directory (the target repo)."""
     cwd = os.getcwd().rstrip(os.sep) + os.sep
     return path.startswith(cwd)
+
+
+def pstats_key(target: str):
+    """The pstats ``(file, line, funcname)`` key for a dotted qualname or an
+    explicit ``file:line:funcname`` location."""
+    loc = parse_location(target)
+    if loc is not None and os.path.isabs(loc[0]):
+        return loc
+    # Relative locations (as printed by the tools) resolve to the live
+    # function to get the absolute filename pstats uses.
+    code = resolve_function(target).__code__
+    return (code.co_filename, code.co_firstlineno, code.co_name)
+
+
+def pstats_label(key) -> str:
+    """``funcname (short/path.py:LINE)``; builtins / C functions (file ``~``)
+    are just their name."""
+    filename, lineno, funcname = key
+    if filename == "~":
+        return funcname
+    return f"{funcname} ({short_path(filename)}:{lineno})"

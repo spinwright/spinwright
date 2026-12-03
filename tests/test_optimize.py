@@ -548,7 +548,7 @@ def test_supervisor_refocus_becomes_the_attempt_focus(tmp_path: Path):
         client.messages.calls[1]["messages"][-1]["content"][0]["content"]
     )
     assert analysis["focus"] == "target_pkg.sum_squares"
-    assert "Call graph for sum_squares" in analysis["analysis"]
+    assert "Call graph from sum_squares (" in analysis["analysis"]
     # (Hot lines and source need line_profiler in the target venv; this
     # fake venv is a bare interpreter symlink, so test_profiling_tools covers
     # those parts.)

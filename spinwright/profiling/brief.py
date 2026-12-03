@@ -9,7 +9,8 @@ the whole conversation). The brief contains:
   ``_prepare_items``). While one in-repo callee accounts for at least
   ``DESCEND_SHARE`` of the current function's time, the focus moves to that
   callee, up to ``MAX_DESCENT`` levels;
-* the final focus's **call graph** (callers / callees);
+* the deep **call tree** below the final focus (``analysis.call_tree``,
+  falling back to its direct callers / callees);
 * its **hottest lines** (line_profiler);
 * its **source**.
 
@@ -33,6 +34,8 @@ BRIEF_MAX_CHARS = 8_000
 SOURCE_MAX_CHARS = 4_000
 DESCEND_SHARE = 0.70
 MAX_DESCENT = 6
+TREE_MAX_NODES = 20
+TREE_MAX_CHARS = 2_500
 _TOP_EDGES = 5
 _TOP_LINES = 8
 _GRAPH_LIMIT = 10  # fetch more than we print, so in-repo callees aren't cut
@@ -109,7 +112,17 @@ def analyze_focus(
             + " → ".join(chain)
             + ". The analysis below is for the final function."
         )
-    sections.append(_format_graph(graph))
+    # The deep call tree below the focus (gprof2dot-style); fall back to the
+    # one-level callers/callees if it fails.
+    tree = analysis.call_tree(
+        venv_python,
+        extraction_path,
+        location(focus),
+        cwd=cwd,
+        max_nodes=TREE_MAX_NODES,
+        max_chars=TREE_MAX_CHARS,
+    )
+    sections.append(tree["text"] if "error" not in tree else _format_graph(graph))
     if "error" not in lines and lines.get("lines"):
         sections.append(_format_lines(lines, label=focus.funcname))
     if "error" not in lines and lines.get("function_source"):

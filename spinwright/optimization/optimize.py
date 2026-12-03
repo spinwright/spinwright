@@ -696,12 +696,15 @@ returned diff (or to revert), with equally concrete instructions.
 Analysis: start from the orchestrator's focus analysis in the first message.
 If one in-repo callee dominated the profiled function, the focus has already
 been moved down to it (the descent chain is shown); the analysis includes the
-final focus's call graph, hottest lines, and source, so you usually don't
-need to re-read it. To move the focus yourself, e.g. back up the chain to a
+deep call tree below the final focus, its hottest lines, and its source,
+so you usually don't need to re-read it. `call_graph` with no qualname shows
+the whole run's call tree (every function above 0.5% of the time, with time
+per call edge and self time): check it for hot spots deeper than, or outside,
+the focus before settling on a fix. To move the focus yourself, e.g. back up the chain to a
 caller where a batched or cached fix belongs, or to a different hot callee,
 call `refocus` (one call returns the full analysis of the new target). For
 narrower detail use `profile_lines` (line hot spots in a function),
-`call_graph` (callers/callees), and `profile_sampling` when the code is many
+`call_graph` (the call tree below one function), and `profile_sampling` when the code is many
 small calls or NumPy/C-heavy (cProfile's overhead distorts both). Profile
 only to locate work. To check whether a candidate patch is good enough, call
 `measure_candidate` (at most {max_measures} times): it runs the orchestrator's
