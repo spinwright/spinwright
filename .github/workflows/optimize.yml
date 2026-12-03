@@ -316,10 +316,28 @@ jobs:
           # Pull spinwright's commits from the workspace into the checkout
           # we already have authenticated via actions/checkout.
           git -C "$GITHUB_WORKSPACE" fetch "${{ steps.prep.outputs.ws }}/repo" "+refs/heads/spinwright/prep:refs/heads/$BRANCH"
+          # The base branch may have moved during the run. GitHub compares a
+          # new branch with the default branch, so if that move touched
+          # .github/workflows/ the push is rejected ("refusing to allow a
+          # GitHub App to create or update workflow ... without `workflows`
+          # permission"), and the PR diff would also appear to revert it.
+          # Rebase spinwright's commits onto the current base first.
+          BASE="${{ github.event.repository.default_branch }}"
+          git -C "$GITHUB_WORKSPACE" fetch origin "$BASE"
+          if ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "origin/$BASE" "$BRANCH"; then
+            echo "$BASE moved during the run; rebasing $BRANCH onto origin/$BASE"
+            if ! git -C "$GITHUB_WORKSPACE" \
+                -c user.name=spinwright -c user.email=spinwright@localhost \
+                rebase "origin/$BASE" "$BRANCH"; then
+              git -C "$GITHUB_WORKSPACE" rebase --abort || true
+              echo "::error::spinwright's commits conflict with changes pushed to $BASE during the run; re-run the workflow (patches are in the run artifacts)"
+              exit 1
+            fi
+          fi
           git -C "$GITHUB_WORKSPACE" push origin "$BRANCH"
           TITLE=$(head -1 "${{ steps.run.outputs.run_dir }}/PR.md" | sed 's/^#\s*//')
           gh pr create \
-            --base "${{ github.event.repository.default_branch }}" \
+            --base "$BASE" \
             --head "$BRANCH" \
             --title "$TITLE" \
             --body-file "${{ steps.run.outputs.run_dir }}/PR.md"

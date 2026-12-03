@@ -19,7 +19,7 @@
 # Models: the supervisor (analysis, delegation, reviews) and the worker
 # (writes code, runs tools) can come from different providers. Leave both
 # blank for the defaults (anthropic/claude-opus-5-5 and
-# anthropic/claude-haiku-5-5), or set `model` to use one spec for both.
+# anthropic/claude-haiku-5-5).
 #
 # Customization:
 #   - `uses:` is pinned to a release tag; the workflow at that tag installs
@@ -62,10 +62,6 @@ on:
         description: "Worker model: writes code, runs tools (e.g. anthropic/claude-haiku-5-5, ollama/glm-5.2, openrouter/openai/gpt-5-mini). Blank = config default."
         required: false
         default: ""
-      model:
-        description: "Optional: one model spec for BOTH roles (the two fields above take precedence)."
-        required: false
-        default: ""
       always_publish:
         description: "Open a PR even when no patch beats the metric (publishes the tested-but-unaccepted change + reasoning for review). Handy when comparing models."
         type: boolean
@@ -81,7 +77,6 @@ jobs:
       extras:       ${{ inputs.extras }}
       supervisor_model: ${{ inputs.supervisor_model }}
       worker_model: ${{ inputs.worker_model }}
-      model:        ${{ inputs.model }}
       always_publish: ${{ inputs.always_publish }}
       # Self-hosted Ollama endpoint; omit to use Ollama Cloud.
       # ollama_host: 'http://10.0.0.5:11434'

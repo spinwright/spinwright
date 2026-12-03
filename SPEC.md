@@ -761,7 +761,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 
 1. **Mixed-provider smoke run.** Roles on different providers are covered by tests but not run live. Run `spinwright optimize ../spinwright-sf --extraction <stem> --worker-model ollama/glm-5.2`, or an `openrouter/...` worker.
 2. **Live `extract` with the harness review.** It has only been exercised with fakes. Run `spinwright extract ../spinwright-sf --test <nodeid>` and check the verdict in NOTES.md.
-3. **One Action run on static-frame.** `static-frame/.github/workflows/spinwright.yml` is updated (2026-12-01) to track spinwright `main`: `uses: …@main` plus `spinwright_install_spec: git+…@main`. It has the `supervisor_model` / `worker_model` / `model` inputs and forwards all four API-key secrets. Before running it:
+3. **One Action run on static-frame.** `static-frame/.github/workflows/spinwright.yml` is updated (2026-12-01) to track spinwright `main`: `uses: …@main` plus `spinwright_install_spec: git+…@main`. It has the `supervisor_model` / `worker_model` inputs (the caller stubs leave out the single `model` shorthand so users pick both roles; the reusable workflow still accepts it) and forwards all four API-key secrets. Before running it:
    - ~~push this repo's `main`~~ (done: `a682158`);
    - commit and push the stub to static-frame's `master` (`workflow_dispatch` workflows must exist on the default branch). As of 2026-12-01 it's still an uncommitted change in `../static-frame`;
    - make sure `ANTHROPIC_API_KEY` is set as a static-frame repo secret (needed for the default models).
@@ -813,6 +813,11 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
    - that `prep` installs `line_profiler` / `pyinstrument` on the runner;
    - that the per-role progress lines and the review show up in the step log and in PR.md;
    - the tokens and wall-clock time against the 15-minute budget.
+
+   First run (2026-12-03, run 47003053212, `test_pivot_core_b`, Opus + Haiku):
+   - The pipeline worked end to end. Focus descended Frame.pivot → pivot_core → `pivot_records_items_to_blocks`.
+   - 2 delegations and 2 `measure_candidate` calls. The patch was accepted: Callgrind −51.4%, wall time −60.8%, review `recommend`. 182k tokens (supervisor 146k, worker 36k), 442 s for the loop.
+   - **The Open PR push was rejected**: "refusing to allow a GitHub App to create or update workflow … without `workflows` permission". `master` had moved during the run with a change to `.github/workflows/spinwright.yml`, and GitHub compares a new branch with the default branch. The fix is in `optimize.yml`: the Open PR step now rebases the spinwright branch onto the current default branch before pushing, and fails with a clear error on a conflict. Not yet verified in CI; re-run the Action.
 2. **Gather more samples** before tuning further. Everything since 2026-11-30 is based on 1–2 runs per version on 5 static-frame tests. A few runs per test, ideally with the structured logging from next step 1, would separate prompt effects from run-to-run variance.
 3. **Decide whether a `not_recommended` review should gate** (§16 Q6). The reduce `order='F'` patch is the motivating case.
 4. **Then release 1.1.0** ("Before releasing" above).
