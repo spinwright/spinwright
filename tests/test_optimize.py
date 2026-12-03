@@ -601,6 +601,7 @@ def test_supervisor_measure_candidate_and_limit(tmp_path: Path):
     assert first["verify_passed"] is True
     assert float(first["improvement"].rstrip("%")) > 20
     assert first["measures_remaining"] == 0
+    assert "last measurement" in first["next_step"]  # nudge to finish
     second = json.loads(
         client.messages.calls[5]["messages"][-1]["content"][0]["content"]
     )

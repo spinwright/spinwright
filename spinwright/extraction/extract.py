@@ -11,6 +11,8 @@ from spinwright.config import Config
 from spinwright.extraction import eligibility
 from spinwright.llm.dispatch import ConversationResult, run_conversation
 from spinwright.llm.factory import ModelRoles
+from spinwright.measurement import walltime
+from spinwright.measurement.runner import DriverError
 from spinwright.optimization import review as review_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
@@ -39,6 +41,10 @@ class ExtractionResult:
     # revision conversations between them.
     reviews: list[review_mod.ExtractionReview] = field(default_factory=list)
     revision_conversations: list[ConversationResult] = field(default_factory=list)
+    # Median seconds per run() call of the committed harness (None if the
+    # timing failed) and the worker's sizing conversations (min_run_seconds).
+    run_seconds: float | None = None
+    sizing_conversations: list[ConversationResult] = field(default_factory=list)
 
 
 def extract(
@@ -99,7 +105,8 @@ def extract(
         repo_dir=ws.repo_dir,
         venv_python=venv_mod.python_executable(ws),
     )
-    system_prompt = _build_system_prompt()
+    min_run = config.measurement.min_run_seconds
+    system_prompt = _build_system_prompt(min_run_seconds=min_run)
     user_message = _build_user_message(
         nodeid=nodeid, test_meta=test_meta, target_path=target_path
     )
@@ -144,6 +151,50 @@ def extract(
             conversation=conversation,
             failure_reason="extraction file did not pass setup/run/verify sanity check",
         )
+
+    # Sizing: the harness must take at least min_run_seconds per run() call.
+    # Measured by the orchestrator (the same timeit driver as the gate); a
+    # short harness goes back to the worker with the number. A sizing round
+    # that breaks the sanity check is rolled back.
+    run_seconds = _time_run(ws, target_path)
+    sizing_conversations: list[ConversationResult] = []
+    while (
+        run_seconds is not None
+        and run_seconds < min_run
+        and len(sizing_conversations) < config.budget.max_extraction_sizing_rounds
+    ):
+        passing_text = target_path.read_text()
+        emit(
+            f"harness run() takes {run_seconds * 1e3:.3f} ms (< "
+            f"{min_run * 1e3:g} ms); worker enlarging the workload…"
+        )
+        sizing_conversations.append(
+            run_conversation(
+                models.worker.provider,
+                model=models.worker.model_id,
+                system=system_prompt,
+                initial_user_message=_build_sizing_message(
+                    target_path=target_path,
+                    run_seconds=run_seconds,
+                    min_run_seconds=min_run,
+                ),
+                tools=tools,
+                max_turns=max_turns,
+                on_progress=lambda msg: emit(f"  worker: {msg}"),
+            )
+        )
+        ok, err = (
+            _sanity_check(ws, target_path)
+            if target_path.exists()
+            else (False, "harness file deleted")
+        )
+        if not ok:
+            emit(f"sizing broke the sanity check; keeping the prior harness ({err})")
+            target_path.write_text(passing_text)
+            break
+        run_seconds = _time_run(ws, target_path)
+    if run_seconds is not None:
+        emit(f"harness run(): {run_seconds * 1e3:.3f} ms per call")
 
     # Supervisor review (advisory): on "revise", the worker gets up to
     # max_extraction_revisions rounds with the feedback. A revision that
@@ -196,6 +247,9 @@ def extract(
             break
         reviews.append(_review())
 
+    # Time the final harness (review revisions may have changed it).
+    if revision_conversations:
+        run_seconds = _time_run(ws, target_path)
     _write_notes(
         notes_path=notes_path,
         ws=ws,
@@ -204,6 +258,9 @@ def extract(
         review=reviews[-1],
         revisions=len(revision_conversations),
         models=models,
+        run_seconds=run_seconds,
+        min_run_seconds=min_run,
+        sizing_rounds=len(sizing_conversations),
     )
     paths_to_commit = [target_path, notes_path]
     init_py = target_path.parent / "__init__.py"
@@ -226,6 +283,8 @@ def extract(
         conversation=conversation,
         reviews=reviews,
         revision_conversations=revision_conversations,
+        run_seconds=run_seconds,
+        sizing_conversations=sizing_conversations,
     )
 
 
@@ -291,6 +350,20 @@ def _sanity_check(ws: Workspace, extraction_path: Path) -> tuple[bool, str | Non
     )
 
 
+def _time_run(ws: Workspace, extraction_path: Path) -> float | None:
+    """Median seconds per run() call (one timeit repeat), or None on failure."""
+    try:
+        wt, _ = walltime.measure(
+            venv_mod.python_executable(ws),
+            extraction_path,
+            repeats=1,
+            cwd=ws.repo_dir,
+        )
+    except (DriverError, OSError):
+        return None
+    return wt.median_seconds
+
+
 def _write_notes(
     *,
     notes_path: Path,
@@ -300,6 +373,9 @@ def _write_notes(
     review: review_mod.ExtractionReview | None = None,
     revisions: int = 0,
     models: ModelRoles | None = None,
+    run_seconds: float | None = None,
+    min_run_seconds: float | None = None,
+    sizing_rounds: int = 0,
 ) -> None:
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     # Convert the source path to repo-relative so absolute paths (which include
@@ -325,8 +401,23 @@ def _write_notes(
             if models is not None
             else ""
         )
+        + _timing_notes(run_seconds, min_run_seconds, sizing_rounds)
         + (_review_notes(review, revisions) if review is not None else "")
     )
+
+
+def _timing_notes(
+    run_seconds: float | None, min_run_seconds: float | None, sizing_rounds: int
+) -> str:
+    if run_seconds is None:
+        return ""
+    line = f"- run() per call: {run_seconds * 1e3:.3f} ms"
+    if min_run_seconds is not None:
+        line += f" (minimum {min_run_seconds * 1e3:g} ms"
+        if run_seconds < min_run_seconds:
+            line += "; below the minimum after the sizing limit"
+        line += f"; sizing rounds: {sizing_rounds})"
+    return line + "\n"
 
 
 def _review_notes(review: review_mod.ExtractionReview, revisions: int) -> str:
@@ -358,7 +449,16 @@ _SYSTEM_PROMPT_TEMPLATE = """\
 You are Spinwright's extraction agent. Your job is to convert a pytest test \
 into a measurement harness with three functions: setup, run, and verify.
 
-As tests are designed to be fast, if practical you can extend the implementation to work on larger scales of data inputs to measure more relevant performance at scale.
+Tests are designed to be fast, but a harness must measure the operation at a \
+meaningful scale: one run() call must take at least __MIN_RUN_MS__ ms (aim for \
+roughly __MIN_RUN_MS__-__AIM_MS__ ms, and well under a second). Below that, timings \
+are dominated by call overhead and improvements that matter at realistic sizes \
+can't show. Reach it by enlarging the inputs the test builds (more rows, \
+columns, elements, labels or groups), keeping the shape of the data (dtypes, \
+index types, duplication, ordering) the test relies on. Prefer larger inputs \
+over calling the same thing repeatedly; when the operation is inherently \
+small, looping over several distinct inputs inside run() is acceptable. The \
+orchestrator times run() and sends the harness back if it is too fast.
 
 The harness will be invoked many times under timeit and (on Linux) Callgrind \
 to measure the cost of the operation under test, then once at the end to \
@@ -374,7 +474,8 @@ def run(state: dict) -> None:
     \"\"\"The hot path under measurement. Called N times. Must not assert
     or mutate state in a way that changes subsequent calls. Should
     invoke the operation under test, optionally stashing the result on
-    state for verify() to inspect. Take any obvious opportunities to increase the size of the data to make the test address larger scales and runtimes.\"\"\"
+    state for verify() to inspect. Sized so one call takes at least
+    __MIN_RUN_MS__ ms (see above).\"\"\"
 
 def verify(state: dict) -> None:
     \"\"\"Correctness check. Called once after the measurement loop.
@@ -398,8 +499,10 @@ Workflow:
    using write_file. If you need to revise, use edit_file or write_file again.
 3. Sanity-check your extraction by calling run_python with a small script that
    does: import the file via importlib.util, call setup(), call run(state),
-   call verify(state). The orchestrator will run the same check after you end
-   the turn — but checking yourself first saves a round-trip.
+   call verify(state), and times a few run(state) calls with
+   time.perf_counter() to confirm one call takes at least __MIN_RUN_MS__ ms.
+   The orchestrator will run the same checks after you end the turn — but
+   checking yourself first saves a round-trip.
 4. When you're confident the extraction is correct, end the turn with a brief
    one-sentence confirmation. Do not produce a long summary.
 
@@ -409,8 +512,10 @@ that case, say so explicitly.
 """
 
 
-def _build_system_prompt() -> str:
-    return _SYSTEM_PROMPT_TEMPLATE
+def _build_system_prompt(*, min_run_seconds: float = 0.001) -> str:
+    return _SYSTEM_PROMPT_TEMPLATE.replace(
+        "__MIN_RUN_MS__", f"{min_run_seconds * 1e3:g}"
+    ).replace("__AIM_MS__", f"{min_run_seconds * 2e4:g}")
 
 
 def _build_user_message(*, nodeid: str, test_meta: dict, target_path: Path) -> str:
@@ -439,6 +544,32 @@ def _build_user_message(*, nodeid: str, test_meta: dict, target_path: Path) -> s
         ]
     )
     return "\n".join(lines)
+
+
+def _build_sizing_message(
+    *, target_path: Path, run_seconds: float, min_run_seconds: float
+) -> str:
+    return "\n".join(
+        [
+            f"You wrote the measurement harness at `{target_path}`. The "
+            f"orchestrator timed it: one run() call takes "
+            f"{run_seconds * 1e3:.3f} ms, below the {min_run_seconds * 1e3:g} ms "
+            "minimum.",
+            "",
+            "Enlarge the workload in setup() so one run() call takes at least "
+            f"{min_run_seconds * 1e3:g} ms (aim for "
+            f"{min_run_seconds * 1e3:g}-{min_run_seconds * 2e4:g} ms). A factor of "
+            f"about {max(min_run_seconds / max(run_seconds, 1e-9), 1) * 3:.0f}x "
+            "more data is a reasonable first guess. Scale the inputs the test "
+            "builds rather than repeating the same call, keep the data's shape "
+            "and dtypes, and update verify() so it still checks the result "
+            "(compute expected values in setup if needed).",
+            "",
+            "Edit the harness in place, re-run the sanity check and time a few "
+            "run() calls with run_python, then end the turn with a "
+            "one-sentence confirmation.",
+        ]
+    )
 
 
 def _build_revision_message(*, target_path: Path, feedback: str) -> str:

@@ -45,6 +45,11 @@ class MeasurementConfig:
     # on earlier gains).
     improvement_threshold: float = 0.20
     min_step_improvement: float = 0.05
+    # Extraction sizing: one run() call must take at least this long, so
+    # timings aren't dominated by call overhead and patches that help at
+    # realistic sizes can show. The worker gets up to
+    # ``budget.max_extraction_sizing_rounds`` rounds to enlarge a short one.
+    min_run_seconds: float = 0.001
     walltime_repeats: int = 3
     callgrind_path: str = "valgrind"
     autoscale_min_instructions: int = 1_000_000_000
@@ -60,6 +65,7 @@ class BudgetConfig:
     max_worker_turns: int = 20  # model rounds per delegated worker conversation
     max_candidate_measures: int = 2  # supervisor measure_candidate calls per attempt
     max_extraction_revisions: int = 1  # worker revisions after supervisor review
+    max_extraction_sizing_rounds: int = 2  # worker rounds to reach min_run_seconds
 
 
 DEFAULT_SUPERVISOR_MODEL = "anthropic/claude-opus-5-5"

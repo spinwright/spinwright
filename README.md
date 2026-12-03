@@ -133,6 +133,12 @@ Harness names avoid pytest's default `test_*.py` / `*_test.py` patterns
 (a root-level `test_foo.py::test_bar` becomes `sw_test_foo__test_bar`), so the
 target's own test run won't collect them.
 
+The harness must take at least `measurement.min_run_seconds` (default 1 ms)
+per `run()` call: spinwright times it after the sanity check and, if it's
+too fast, sends it back to the worker to enlarge the inputs (up to
+`budget.max_extraction_sizing_rounds` rounds, default 2). The measured time is
+recorded in `NOTES.md`.
+
 After the sanity check, the supervisor reviews the harness for fidelity to
 the original test (same code paths, original assertions kept, deterministic
 setup, sensible scale-up). If it asks for changes, the worker revises, up to
@@ -287,6 +293,7 @@ slow_threshold_seconds = 0.001
 [measurement]
 improvement_threshold = 0.20   # vs the unchanged code
 min_step_improvement = 0.05    # each stacked patch's own step
+min_run_seconds = 0.001        # extraction: minimum time per run() call
 walltime_repeats = 3
 
 [budget]
@@ -296,6 +303,7 @@ max_worker_delegations = 4   # delegate_to_worker calls per attempt
 max_worker_turns = 20        # model rounds per delegated worker conversation
 max_candidate_measures = 2   # supervisor measure_candidate calls per attempt
 max_extraction_revisions = 1 # worker revisions after the supervisor's harness review
+max_extraction_sizing_rounds = 2 # worker rounds to reach min_run_seconds
 max_wall_clock_minutes = 15
 tokens_per_run = 2_000_000
 

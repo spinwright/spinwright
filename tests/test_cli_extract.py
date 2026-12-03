@@ -184,7 +184,14 @@ def verify(state):
 # ---------------------------------------------------------------------------
 
 
-def test_extract_cli_reuses_existing_workspace_and_succeeds(tmp_path: Path, capsys):
+def test_extract_cli_reuses_existing_workspace_and_succeeds(
+    tmp_path: Path, capsys, monkeypatch
+):
+    # The default config's sizing check (min_run_seconds) would send this
+    # microsecond toy harness back for enlargement; test_extract covers that.
+    from spinwright.extraction import extract as extract_mod
+
+    monkeypatch.setattr(extract_mod, "_time_run", lambda *a: 0.01)
     ws = _make_workspace(tmp_path)
     # Default config uses corpus.dir = "spinwright"; the CLI test
     # exercises that default path (test_extract.py's narrower tests override it).

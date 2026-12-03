@@ -307,6 +307,16 @@ def optimize_once(
                 )
         candidate_measures.append(result)
         result["measures_remaining"] = max_measures - len(candidate_measures)
+        if result["measures_remaining"] == 0:
+            # Seen live: after the last measurement the supervisor kept
+            # reading source for several rounds (each re-sending a 40k+
+            # context) without changing the outcome.
+            result["next_step"] = (
+                "That was your last measurement. Decide now: end your turn "
+                "with your final summary (the orchestrator measures and gates "
+                "the current tree), or delegate one last, specific fix. Don't "
+                "read more source or profile."
+            )
         return result
 
     supervisor_tools = registry.build_supervisor_tools(
@@ -796,7 +806,9 @@ only to locate work. To check whether a candidate patch is good enough, call
 own wall-time measurement of the current tree against this attempt's
 baseline and reports the improvement vs the {threshold:.0%} threshold and
 whether verify() passes. Never use the profilers to estimate a patch's gain.
-Keep tool calls few, since each round re-sends the whole conversation.
+Keep tool calls few, since each round re-sends the whole conversation. Once
+the work is done or your measurements are used up, end your turn promptly
+with your final summary instead of reading more code.
 
 Tools available (each tool's full JSON Schema is sent alongside this prompt):
 {tools_section}

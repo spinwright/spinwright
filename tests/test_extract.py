@@ -171,11 +171,16 @@ _DEFAULT_TEST = """
 """
 
 
-def _config(corpus_dir: str = "extractions") -> cfg_mod.Config:
+def _config(
+    corpus_dir: str = "extractions", min_run_seconds: float = 0.0
+) -> cfg_mod.Config:
+    # min_run_seconds=0 disables the sizing check except in the sizing tests,
+    # whose scripted turns include the worker's sizing round.
     return cfg_mod.from_dict(
         {
             "corpus": {"dir": corpus_dir},
             "budget": {"max_extraction_turns": 6},
+            "measurement": {"min_run_seconds": min_run_seconds},
         }
     )
 
@@ -563,3 +568,96 @@ def test_missing_test_file_short_circuits(tmp_path: Path):
     assert not result.success
     assert "not found" in (result.failure_reason or "")
     assert client.messages.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Sizing: run() must take at least measurement.min_run_seconds
+# ---------------------------------------------------------------------------
+
+
+# Stands in for "a larger workload": the same call plus ~3 ms of waiting.
+_SIZED_EXTRACTION = _GOOD_EXTRACTION.replace(
+    "from target_pkg import sum_of_squares",
+    "import time\nfrom target_pkg import sum_of_squares",
+).replace(
+    'state["_out"] = sum_of_squares(state["xs"])',
+    'state["_out"] = sum_of_squares(state["xs"])\n    time.sleep(0.003)',
+)
+
+
+def _write_turns(path: Path, content: str, tool_id: str) -> list[FakeMessage]:
+    return [
+        FakeMessage(
+            content=[
+                FakeToolUse(
+                    id=tool_id,
+                    name="write_file",
+                    input={"path": str(path), "content": content.lstrip("\n")},
+                )
+            ],
+            stop_reason="tool_use",
+        ),
+        FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
+    ]
+
+
+def _harness_path(ws) -> Path:
+    return (
+        ws.repo_dir / "extractions" / "tests_test_mod__test_sum_of_squares.py"
+    ).resolve()
+
+
+def test_short_harness_gets_a_sizing_round(tmp_path: Path):
+    """The first harness runs in microseconds; the orchestrator times it and
+    sends it back with the number; the enlarged harness is committed."""
+    ws = _make_workspace(tmp_path, _DEFAULT_TEST)
+    target = _harness_path(ws)
+    client = FakeClient()
+    client.messages.queue(
+        *_write_turns(target, _GOOD_EXTRACTION, "w1"),
+        *_write_turns(target, _SIZED_EXTRACTION, "w2"),  # sizing round
+        *_extraction_review("approve", "ok"),
+    )
+    result = extract.extract(
+        ws=ws,
+        nodeid="tests/test_mod.py::test_sum_of_squares",
+        config=_config(min_run_seconds=0.001),
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.success, result.failure_reason
+    assert len(result.sizing_conversations) == 1
+    assert result.run_seconds is not None and result.run_seconds >= 0.001
+    sizing_msg = client.messages.calls[2]["messages"][0]["content"][0]["text"]
+    assert "below the 1 ms minimum" in sizing_msg
+    assert "time.sleep(0.003)" in target.read_text()
+    notes = result.notes_path.read_text()
+    assert "run() per call:" in notes and "sizing rounds: 1" in notes
+    assert not client.messages.responses
+
+
+def test_sizing_that_breaks_sanity_is_rolled_back(tmp_path: Path):
+    ws = _make_workspace(tmp_path, _DEFAULT_TEST)
+    target = _harness_path(ws)
+    client = FakeClient()
+    client.messages.queue(
+        *_write_turns(target, _GOOD_EXTRACTION, "w1"),
+        *_write_turns(target, "def setup(:\n", "w2"),  # syntax error
+        *_extraction_review("approve", "ok"),
+    )
+    result = extract.extract(
+        ws=ws,
+        nodeid="tests/test_mod.py::test_sum_of_squares",
+        config=_config(min_run_seconds=0.001),
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.success  # the passing (if short) harness is kept
+    assert target.read_text() == _GOOD_EXTRACTION.lstrip("\n")
+    assert result.run_seconds is not None and result.run_seconds < 0.001
+    assert "below the minimum" in result.notes_path.read_text()
+    assert not client.messages.responses
+
+
+def test_extraction_prompt_states_the_minimum():
+    prompt = extract._build_system_prompt(min_run_seconds=0.002)
+    assert "at least 2 ms" in prompt and "2-40 ms" in prompt
+    assert "__MIN_RUN_MS__" not in prompt and "__AIM_MS__" not in prompt

@@ -225,13 +225,21 @@ def verify(state: dict) -> None:
     Contains the original test's assertions adapted to read from state."""
 ```
 
-The prompt explicitly encourages the LLM to **scale up input sizes** where obvious, so `run()` spends its time in the target package rather than in harness overhead.
+**Minimum size.** One `run()` call must take at least `measurement.min_run_seconds`. The default is 0.001 (1 ms); the prompt asks for roughly 1–20 ms and well under a second.
+- **Why:** below that, timings are dominated by call overhead, and patches that help at realistic sizes can't show. Example: static-frame's first CI review PR was on a ~0.16 ms harness.
+- **How the worker is told to reach it:** enlarge the inputs the test builds, keeping the data's shape and dtypes. Looping over several distinct inputs is acceptable only for inherently small operations. The worker also times a few `run()` calls itself during its sanity check.
 
 After the conversation, the orchestrator:
 1. **Sanity-checks** the harness: `setup → run → verify` once in a subprocess of the target venv (30 s timeout), expecting a `SANITY_OK` marker. On failure nothing is committed (the `.py` is left on disk) and the error is reported. There is no automatic retry.
-2. **Supervisor review** (advisory; `review.review_extraction`): the supervisor sees the original test source and the harness (it may `read_source`) and calls `submit_extraction_review` with `approve` or `revise` + feedback, checking fidelity (same code paths, real work in `run()`, original assertions kept in `verify()`, deterministic `setup()`, sensible scale-up, no state mutation across calls). On `revise`, the worker gets a revision conversation with the feedback (same tools), followed by a new sanity check and review, up to `budget.max_extraction_revisions` rounds (default 1). A revision that fails the sanity check (or deletes the file) is rolled back to the last passing harness and the loop stops. The final verdict does not block the commit. A review that errors or never calls the submit tool is recorded as `error` / `unknown`.
-3. Writes `<sanitized_id>.NOTES.md` with: source nodeid, repo-relative source path, test kind, source commit SHA (workspace HEAD), UTC extraction timestamp, Spinwright version, worker and supervisor specs, and a "Supervisor review" section (final verdict, revision rounds, feedback). (`run` parses the nodeid back to label the PR.)
-4. Commits all three files as `spinwright: extract {nodeid}` with author `spinwright <spinwright@localhost>`.
+2. **Sizing.**
+   - **Measurement:** the orchestrator times `run()` with the gate's timeit driver (`walltime.measure`, one repeat).
+   - **Too short:** the worker gets a sizing conversation (same tools) with the measured time and a suggested scale factor, then a new sanity check and timing. That repeats up to `budget.max_extraction_sizing_rounds` rounds (default 2).
+   - **Rollback:** a sizing round that fails the sanity check is rolled back to the last passing harness.
+   - **Still too short after the limit:** the harness is committed anyway.
+   - **Recording:** the per-call time is recorded on `ExtractionResult.run_seconds` and in `NOTES.md` ("run() per call: … (minimum 1 ms; sizing rounds: N)", flagged when it's still below the minimum).
+3. **Supervisor review** (advisory; `review.review_extraction`): the supervisor sees the original test source and the harness (it may `read_source`) and calls `submit_extraction_review` with `approve` or `revise` + feedback, checking fidelity (same code paths, real work in `run()`, original assertions kept in `verify()`, deterministic `setup()`, sensible scale-up, no state mutation across calls). On `revise`, the worker gets a revision conversation with the feedback (same tools), followed by a new sanity check and review, up to `budget.max_extraction_revisions` rounds (default 1). A revision that fails the sanity check (or deletes the file) is rolled back to the last passing harness and the loop stops. The final verdict does not block the commit. A review that errors or never calls the submit tool is recorded as `error` / `unknown`.
+4. Writes `<sanitized_id>.NOTES.md` with: source nodeid, repo-relative source path, test kind, source commit SHA (workspace HEAD), UTC extraction timestamp, Spinwright version, worker and supervisor specs, and a "Supervisor review" section (final verdict, revision rounds, feedback). (`run` parses the nodeid back to label the PR.)
+5. Commits all three files as `spinwright: extract {nodeid}` with author `spinwright <spinwright@localhost>`.
 
 ### 5.4 Reusing Extractions
 
@@ -427,6 +435,7 @@ allow_pure_conftest_imports = false
 [measurement]
 improvement_threshold = 0.20   # vs the unchanged code (§6.3)
 min_step_improvement = 0.05    # each stacked patch's own step
+min_run_seconds = 0.001        # extraction: minimum time per run() call (§5.3)
 walltime_repeats = 3
 callgrind_path = "valgrind"
 autoscale_min_instructions = 1_000_000_000
@@ -440,6 +449,7 @@ max_worker_delegations = 4     # delegate_to_worker calls per optimization attem
 max_worker_turns = 20          # model rounds per delegated worker conversation
 max_candidate_measures = 2     # supervisor measure_candidate calls per attempt
 max_extraction_revisions = 1   # worker revisions after a "revise" harness review
+max_extraction_sizing_rounds = 2  # worker rounds to reach min_run_seconds
 
 [models]
 supervisor = ""                # "" ⇒ model, else "anthropic/claude-opus-5-5"
@@ -844,6 +854,12 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
 7. **Measure over more samples.** Two runs on one test show the cost effect but can't separate prompt effects on patch quality from run-to-run variance. Compare per-role tokens, delegations, worker rounds, gain, memory and review verdicts on 3–5 static-frame tests, ideally once next step 1 below (structured logging) lands. Also watch whether the supervisor, which can't benchmark, now profiles the patched code itself to estimate the gain (it profiled twice after delegating in run 2); that's useful, but adds supervisor tokens.
 
 ### Start here next time
+
+**Token trim and harness sizing (2026-12-03).**
+- **Trigger:** static-frame PR #1213 (`test_pivot_core_b`, review PR at −18.1% Callgrind; the user plans to merge it). Its supervisor used 487k tokens: after its last `measure_candidate` it spent 4 more rounds reading source with a 40k+ context.
+- **Token trim:** the last `measure_candidate` result now carries a `next_step` telling the supervisor to finish (or delegate one last fix), and the prompt says to end promptly once measurements are used up.
+- **Harness sizing:** that harness ran ~0.16 ms per `run()` call. Extraction now enforces `min_run_seconds` (1 ms) with worker sizing rounds (§5.3).
+
 
 **Formatting step (2026-12-03).** `spinwright run --format-command` (Action input `format_command`, default `ruff format`; static-frame's stub sets `nox -s format`) runs the repo's formatter as the last step on the branch, keeping only spinwright's files (§10.5). I checked it against the scratch workspace's two reduce patches: it fixed patch 1's out-of-order import and reformatted the new helper, and reverted the formatter's changes to the harness files. The static-frame stub change is uncommitted there.
 
