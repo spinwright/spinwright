@@ -135,19 +135,44 @@ def render(
             continue
         order[key] = len(order)
         push_children(key)
-    home: dict = {}
-    for key, rank in order.items():
-        if key == root:
-            continue
+
+    def best_parent(key, *, earlier_only: bool):
+        rank = order[key]
         best = None
         for parent, e in stats.stats[key][4].items():
-            if (
-                order.get(parent, rank) < rank
-                and e[3] >= edge_threshold * total
-                and (best is None or e[3] > best[1])
-            ):
+            if parent not in order or e[3] < edge_threshold * total:
+                continue
+            if earlier_only and order[parent] >= rank:
+                continue
+            if best is None or e[3] > best[1]:
                 best = (parent, e[3])
-        home[key] = best[0]  # the parent that put it on the heap qualifies
+        return best[0] if best else None
+
+    # Home = the shown caller with the largest edge, wherever it was placed
+    # (a big shared function is often placed before its main caller, since
+    # placement follows total time). If that makes a home chain loop instead
+    # of reaching the root, fall back to the best earlier-placed caller,
+    # which always exists (the one that put it on the heap) and can't loop.
+    home: dict = {
+        key: best_parent(key, earlier_only=False) for key in order if key != root
+    }
+
+    def reaches_root(key) -> bool:
+        seen = set()
+        while key != root:
+            if key in seen:
+                return False
+            seen.add(key)
+            key = home[key]
+        return True
+
+    changed = True
+    while changed:
+        changed = False
+        for key in order:
+            if key != root and not reaches_root(key):
+                home[key] = best_parent(key, earlier_only=True)
+                changed = True
     omitted = len(reachable) - len(order)
 
     # Pre-assign ids in print order so forward references ("expanded below")

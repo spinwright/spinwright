@@ -261,7 +261,31 @@ Valgrind client-request macros need inline assembly, so instead of toggling inst
 - **Callgrind per-call instructions** when the baseline Callgrind measurement succeeded;
 - otherwise **median wall time**.
 
-A patch is accepted if `improvement ≥ measurement.improvement_threshold` (default 0.20). Each patch is gated **individually** against a freshly measured baseline of the current HEAD (which includes earlier accepted patches). The PR reports the total from the loop's original baseline to the final state. There is no soft-accept.
+The reference is the **unchanged code**, so stacked patches count together (decided 2026-12-02). The rule depends on whether earlier accepted patches are already applied:
+- **Nothing stacked** (the usual case, e.g. the first patch of a run): accept if `improvement ≥ measurement.improvement_threshold` (default 0.20) against this attempt's baseline, which *is* the unchanged code.
+- **Stacked** (earlier accepted patches are applied), both must hold:
+  - **Total:** the improvement against the unchanged code is `≥ improvement_threshold`.
+  - **Step:** this patch's own improvement against the state before it is `≥ measurement.min_step_improvement` (default 0.05).
+
+  The step floor stops a near-zero change riding on earlier gains. Complementary patches still count: e.g. a −17% patch on top of an accepted −21% one.
+
+**What "unchanged code" means** (`optimization/reference.py`): the newest commit on HEAD's first-parent history not authored by spinwright. All spinwright commits use `spinwright@localhost`. In CI that's the checked-out commit. In a workspace reused across runs, it's the commit below every accepted patch, extraction commit and revert.
+- **When it's measured separately:** only if HEAD has code changes since that commit, outside the corpus dir. The extraction is then measured once per `optimize` / `run` invocation, in a temporary `git worktree` of that commit, with the corpus dir copied in.
+- **Fallback:** if that fails (e.g. the old code can't import, or `verify` fails), the gate falls back to the attempt's baseline and says so in the progress log.
+- **Within a `run` loop that started on unchanged code:** the loop's initial baseline is the reference once a patch has been accepted.
+
+**What gets reported:**
+- `OptimizationResult.total_improvement` and `reference_label`, set when stacked.
+- `measure_candidate` returns a `vs_unchanged_code` block and the step floor.
+- The supervisor prompt explains the stacked rule.
+- Commit messages add `; -Y% vs unchanged code`.
+
+The PR still reports the total from the loop's original baseline to the final state.
+
+**Where stacking happens:**
+- **In the GitHub Action:** every run starts from a fresh clone of the default branch, so the loop's first baseline *is* the unchanged code. Stacking only happens within one run's loop, which is the intended case.
+- **In a local workspace reused across runs:** earlier runs' accepted patches, including ones made for *other* tests, stay in place underneath, and they count toward the total. For example, in the scratch workspace `frame_group_c`'s sort patch alone took `reduce_to_frame_a1` from 5,624 µs to 2,139 µs (−62%), so later reduce patches only had to clear the 5% step.
+- **For evals that should behave like the Action:** reset the workspace's code to the unchanged commit between runs. See §19 for how.
 
 ### 6.4 Non-Linux and Missing Valgrind
 
@@ -297,7 +321,7 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
 3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Every new path seen during the attempt is tracked, since intent-to-add files no longer list as untracked; ones deleted again are dropped from the index. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
 4. Measure the candidate. Verify failure, crash or uncomputable improvement → reject, `git checkout` all tracked changes, and delete the new files.
 5. If the candidate was measured and `verify` passed, the supervisor writes an advisory **patch review** (§7.6) before the gate decision is applied (so `read_source` still sees the patched code).
-6. Below threshold → reject and revert as in step 4. Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
+6. Gate fails (§6.3: threshold vs the unchanged code, plus the minimum step when stacked) → reject and revert as in step 4. Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
 
 ### 7.3 Stopping Conditions
 
@@ -353,7 +377,7 @@ Supervisor-only analysis tools (`profiling/analysis.py`; drivers in `profiling/d
 
 | Tool | Parameters | Purpose |
 |---|---|---|
-| `measure_candidate` | — | The orchestrator's wall-time measurement (`walltime.measure`, same repeats as the gate) of the current working tree vs this attempt's baseline: medians, % improvement vs the threshold, `verify` result (+ error), peak memory; a note when the gate is Callgrind. At most `budget.max_candidate_measures` (default 2) per attempt; further calls return an error. Results are recorded on `OptimizationResult.candidate_measures`. Gives the supervisor a cheap, explicit way to decide whether to iterate, instead of improvising with profilers. |
+| `measure_candidate` | — | The orchestrator's wall-time measurement (`walltime.measure`, same repeats as the gate) of the current working tree vs this attempt's baseline: medians, % improvement vs the threshold (when patches are stacked, also `vs_unchanged_code` and the minimum step, §6.3), `verify` result (+ error), peak memory; a note when the gate is Callgrind. At most `budget.max_candidate_measures` (default 2) per attempt; further calls return an error. Results are recorded on `OptimizationResult.candidate_measures`. Gives the supervisor a cheap, explicit way to decide whether to iterate, instead of improvising with profilers. |
 | `refocus` | `qualname` (dotted name or `file:LINE:func`) | Make that function the attempt's focus and return its full analysis (call tree, hottest lines, source; no automatic descent) in one call. It replaces several separate tool rounds when the work is elsewhere. |
 | `profile_lines` | `qualname` (dotted name or `file:LINE:func`), `iterations?` (50) | line_profiler on one function while `run()` executes: per-line hits, time, % of the function (top 40 lines, source order) |
 | `call_graph` | `qualname?` (same forms; omitted = `run()`), `min_percent?` (0.5) | The deep cProfile call graph as an indented text tree, like gprof2dot: every function reachable through edges ≥ 0.1% whose total is ≥ `min_percent`% of `run()`'s time, up to 50 functions / 6,000 chars. Each line gives % of `run()`'s time through that call edge, calls on it, `[id]` function (short path:line, usable as a `file:LINE:func` location) and self %. A shared function is expanded once, under its largest caller; other edges print `→ [id]`. Ends with the top 8 by self time. The one-level callers/callees JSON (`analysis.call_graph`) remains internal, for the focus descent. |
@@ -401,7 +425,8 @@ explicit_nodeid = ""           # unused
 allow_pure_conftest_imports = false
 
 [measurement]
-improvement_threshold = 0.20
+improvement_threshold = 0.20   # vs the unchanged code (§6.3)
+min_step_improvement = 0.05    # each stacked patch's own step
 walltime_repeats = 3
 callgrind_path = "valgrind"
 autoscale_min_instructions = 1_000_000_000
@@ -616,7 +641,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 - **Model tiering & summarization.** *Partly built in 1.1.0 as the supervisor/worker split (§4.2).* Still deferred: a small model summarizing large tool outputs before they reach the supervisor.
 - **Observability.** JSONL log of every LLM turn, tool call and measurement; per-model token usage; retain raw profiler output in the run dir; a `spinwright report <run_id>` command.
 - **Additional tools.** `list_callers(qualname)`; syntax-checking edits with `compile()` before measuring.
-- **Soft-accept** (stacking sub-threshold patches until they jointly cross 20%) — considered and **rejected**; each patch must clear the gate alone.
+- **Soft-accept** (stacking sub-threshold patches until they jointly cross 20%): rejected. A sub-threshold patch on unchanged code is still reverted. Since 2026-12-02, though, a patch stacked on accepted ones is judged by the stack's total against the unchanged code, plus a 5% minimum step (§6.3).
 
 ## 19. Picking This Up
 
@@ -625,7 +650,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 ### Where things stand
 
 - **Version 1.1.0, unreleased.** 1.0.0 was released to PyPI on 2026-06-18. 1.1.0 adds everything in "Done this session" below. The pipeline works end to end locally, and as a reusable GitHub Action against static-frame (verified with 1.0.0-era code; not yet re-run in CI with 1.1.0).
-- **Tests:** 296 passed, 1 skipped by default (`pytest`, ~40 s). There are also 16 `slow` tests (`pytest -m slow`, ~95 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
+- **Tests:** 307 passed, 1 skipped by default (`pytest`, ~45 s). There are also 18 `slow` tests (`pytest -m slow`, ~115 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
 - **Two model roles.** A supervisor (default `anthropic/claude-opus-5-5`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
 - **Single-shot by default:** `max_patches_proposed = 1` and a 15-minute wall clock, so a typical `run` is one focus → one delegated patch → one gate decision → one review.
 - **First live run with the two roles** (2026-11-30, `optimize` on `test_index_hierarchy_union` in `../spinwright-sf`, Opus supervisor + Haiku worker):
@@ -809,7 +834,35 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
 
 ### Start here next time
 
-**Deep call graph (2026-12-02).** `call_graph` now returns the whole call tree (gprof2dot-style, as text) rather than one level of callers/callees; see §8.2. This was prompted by the user's earlier static-frame workflow (`static_frame/profile/__main__.py` `graph()` → gprof2dot), where the bottleneck was often several levels below the suspected function. With no qualname it covers the whole run. On `reduce_to_frame_a1` it shows `TypeBlocks._slice_blocks` at 49% self time, 10 levels below `run()` (~4k chars). The brief now carries the tree below the final focus, and the supervisor prompt says to check the whole-run tree before settling on a fix. Relative `file:line:func` locations, as the tools print them, now resolve in all analysis tools. Not yet evaluated in a live optimize run.
+**Gate against the unchanged code (2026-12-02, user decision).**
+- **The decision:** stacked patches count. The threshold stays at 20%, measured against the code before any spinwright patch. Each stacked patch must add at least 5% of its own (`min_step_improvement`). See §6.3.
+- **What prompted it:** on `reduce_to_frame_a1`, the `_slice_blocks` patch alone is −17% (below the gate), and the `order='F'` patch alone is about −21%. Stacked, the two reach about −47%.
+- **Lowering the threshold:** considered and declined, to avoid many small changes. The deeper analysis tools are already producing more substantial suggestions.
+- **Not yet exercised in a live LLM run.**
+- **First run after the reset:** 2026-12-02, `spinwright run` on `reduce_to_frame_a1`, `max_patches_proposed = 2`, Opus + Haiku.
+  - **Iteration 1: accepted, −63.8%** (Callgrind unavailable on macOS, so wall time). Median 5,317 → 1,978 µs, review `recommend`, 65k tokens, 76 s, 1 delegation, 1 `measure_candidate`.
+    - **The patch:** `_argsort_stable` in `type_blocks.py` stable-sorts small-range integers through a shifted uint8/uint16 view, so NumPy uses its O(n) radix sort.
+    - **Rediscovered:** it is the same idea as the earlier `frame_group_c` patch `cf92497`, found again from the unchanged code.
+  - **Iteration 2: no edits** (119k tokens), so the stacked gate wasn't exercised live.
+    - Iteration 2 picked `_prepare_items`, but the descent led back to `Frame._axis_group_iloc_items`, iteration 1's final focus.
+    - **Possible follow-up:** stop the descent at an already-explored function.
+- **Scratch workspace reset (2026-12-02):** the code in `../spinwright-sf/repo` is back to upstream `0b1e2fc`. The reset is one spinwright-authored commit, `2dabc0d`, made by checking out every non-corpus path that differed from `0b1e2fc`. The extraction harnesses in `spinwright/` stay. Before each eval run, reset the same way: `git checkout <unchanged> -- <changed code paths>`, then commit with `spinwright@localhost`.
+
+
+**Deep call graph (2026-12-02).** `call_graph` now returns the whole call tree (gprof2dot-style, as text) rather than one level of callers/callees; see §8.2. This was prompted by the user's earlier static-frame workflow (`static_frame/profile/__main__.py` `graph()` → gprof2dot), where the bottleneck was often several levels below the suspected function. With no qualname it covers the whole run. On `reduce_to_frame_a1` it shows `TypeBlocks._slice_blocks` at 49% self time, 10 levels below `run()` (~4k chars). The brief now carries the tree below the final focus, and the supervisor prompt says to check the whole-run tree before settling on a fix. Relative `file:line:func` locations, as the tools print them, now resolve in all analysis tools.
+
+Live runs on `reduce_to_frame_a1` (2026-12-02, Opus + Haiku):
+
+| Run | Start state | Outcome | Review | Supervisor rounds / tokens (in) | Worker tokens (in) | Used `call_graph`? |
+|---|---|---|---|---|---|---|
+| 1 | with `2872852` (`order='F'` in `blocks_to_array_2d`) | **accepted, −33.1%** (patch in `_slice_blocks`: column-wise gather for tall, narrow blocks) | neutral | 10 / 129k | 42k | no; the brief's tree pointed at `_slice_blocks` |
+| 2 | original code (both reduce patches reverted) | rejected: no edits (measures −0.4%, +3.4%) | – | 12 / 186k | 250k (one worker ran 16 rounds) | yes, once (tree had the home-caller bug below) |
+| 3 | original code, tree fixed | rejected, −12.5% (peak memory −27%) | neutral | 12 / 202k | 97k | no |
+
+- **Home-caller bug, found and fixed after run 2.** Each shared function is meant to be expanded under the caller that sends it the most time. To keep the tree free of loops, the first version only allowed callers placed earlier. On reduce, that put `TypeBlocks.from_blocks` (40%) under `ReduceAxis.to_frame` via a 0.2% edge instead of under `_extract`. The rule now uses the largest shown caller, falling back to an earlier-placed one only to break a loop. A regression test covers it.
+- **`_slice_blocks` is a real hot spot.** It takes 38.5% self time on the original code, so it is not an artifact of `2872852`.
+- **The supervisor rarely calls the whole-run tree.** Even so, it went after the sort/slice path in all three runs, so the brief's tree is doing the work.
+- **Outcomes vary a lot between runs.** Measured gains ranged from 0% to −33% for the same target. More samples are needed before tuning further (next step 2).
 
 
 1. **Run the Action on static-frame** (after committing the stub there; see "Before releasing" item 3). It's the first CI run of the supervisor/worker pipeline, the analysis tools and `measure_candidate`. Check:
@@ -825,7 +878,16 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
 3. **Decide whether a `not_recommended` review should gate** (§16 Q6). The reduce `order='F'` patch is the motivating case.
 4. **Then release 1.1.0** ("Before releasing" above).
 
-Scratch state: `../spinwright-sf/repo` branch `spinwright/prep` carries the accepted patches `cf92497` (frame_group_c, −59%), `de3eed3` (pivot, −37%) and `2872852` (reduce, −23%, review: not_recommended; likely revert). Branch `sw-live-run-1` keeps the first live run's patch (`ae72f13`).
+Scratch state (2026-12-02):
+- **Current branch:** `../spinwright-sf/repo` is on branch `master`. Its code equals upstream `0b1e2fc`, after reset commit `2dabc0d`.
+- **Earlier accepted patches**, still in its history:
+  - `cf92497`: frame_group_c, −59%.
+  - `de3eed3`: pivot, −37%.
+  - `2872852`: reduce, `order='F'`.
+  - `7a671da`: reduce, `_slice_blocks`.
+
+  `git show` recovers any of them.
+- **Branch `sw-live-run-1`** keeps the first live run's patch (`ae72f13`).
 
 ### Suggested next steps
 

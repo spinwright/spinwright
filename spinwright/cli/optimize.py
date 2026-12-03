@@ -12,6 +12,7 @@ from spinwright.llm import factory as factory_mod
 from spinwright.llm.providers.base import Provider
 from spinwright.measurement.runner import DriverError
 from spinwright.optimization import loop as loop_mod
+from spinwright.optimization import reference as reference_mod
 from spinwright.optimization import optimize as opt_mod
 from spinwright.profiling import cprofile
 from spinwright.repo import venv as venv_mod
@@ -74,7 +75,13 @@ def _report(result: opt_mod.OptimizationResult) -> None:
         )
     if result.relative_callgrind_improvement is not None:
         print(f"  callgrind delta:    {result.relative_callgrind_improvement:+.2%}")
-    if result.relative_improvement is not None:
+    if result.total_improvement is not None:
+        print(
+            f"  primary delta:      {result.relative_improvement:+.2%} this patch; "
+            f"{result.total_improvement:+.2%} vs {result.reference_label} "
+            f"(threshold {result.threshold:.0%})"
+        )
+    elif result.relative_improvement is not None:
         print(
             f"  primary delta:      {result.relative_improvement:+.2%} (threshold {result.threshold:.0%})"
         )
@@ -195,6 +202,9 @@ def run(
         models=models,
         focus_hint=focus,
         on_progress=_progress,
+        reference=reference_mod.measure_unchanged(
+            ws, extraction, cfg, on_progress=_progress
+        ),
     )
     _report(result)
     return 0 if result.accepted else 1

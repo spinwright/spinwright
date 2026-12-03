@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -13,6 +14,7 @@ from spinwright.measurement import walltime
 from spinwright.measurement.runner import DriverError
 from spinwright.measurement.types import CallgrindResult, VerifyResult, WalltimeResult
 from spinwright.optimization import review as review_mod
+from spinwright.optimization.reference import Reference
 from spinwright.profiling import brief as brief_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
@@ -74,6 +76,12 @@ class OptimizationResult:
     focus_chain: list[str] = field(default_factory=list)
     # Results of the supervisor's measure_candidate calls (in order).
     candidate_measures: list[dict] = field(default_factory=list)
+    # Primary-metric improvement vs the unchanged code (the gate's reference)
+    # when earlier accepted patches are stacked below this one; None when
+    # this attempt's baseline is the unchanged code (then it equals
+    # ``relative_improvement``).
+    total_improvement: float | None = None
+    reference_label: str | None = None
 
 
 def optimize_once(
@@ -84,8 +92,19 @@ def optimize_once(
     models: ModelRoles,
     focus_hint: FocusHint | None = None,
     on_progress: Callable[[str], None] | None = None,
+    reference: Reference | None = None,
+    explored: Collection[str] = (),
 ) -> OptimizationResult:
     """Run one optimization attempt against ``extraction_path``.
+
+    ``reference`` is the unchanged code's measurement when earlier accepted
+    patches are already applied (see ``optimization.reference``): the patch
+    must then beat the unchanged code by the threshold AND improve on this
+    attempt's baseline by ``min_step_improvement``. Without it, this
+    attempt's baseline is the unchanged code and the threshold applies to it.
+
+    ``explored`` holds the ``file:line:func`` keys of functions earlier loop
+    iterations worked on; the focus descent stops before them.
 
     Workflow:
       1. Measure baseline wallclock + verify.
@@ -137,6 +156,17 @@ def optimize_once(
     primary_metric = (
         "callgrind_instructions" if baseline_cg is not None else "walltime_median"
     )
+    min_step = config.measurement.min_step_improvement
+    stacked = reference is not None
+
+    def _total(candidate_wt, candidate_cg) -> float | None:
+        """Primary-metric improvement vs the unchanged code (stacked only)."""
+        if reference is None:
+            return None
+        if primary_metric == "callgrind_instructions" and reference.callgrind:
+            return _relative_callgrind_improvement(reference.callgrind, candidate_cg)
+        return _relative_walltime_improvement(reference.walltime, candidate_wt)
+
     max_turns = config.budget.max_extraction_turns
     # Snapshot untracked files so new modules the agents create can be told
     # apart from pre-existing ones and included in (or reverted from) the patch.
@@ -260,6 +290,14 @@ def optimize_once(
                     "candidate": wt.peak_memory_bytes,
                 },
             }
+            if stacked:
+                total = _relative_walltime_improvement(reference.walltime, wt)
+                result["vs_unchanged_code"] = {
+                    "median_us": round(reference.walltime.median_seconds * 1e6, 2),
+                    "improvement": f"{total:+.1%}" if total is not None else None,
+                    "threshold": f"{threshold:.0%}",
+                }
+                result["min_step"] = f"{min_step:.0%} (the 'improvement' above)"
             if not vr.passed:
                 result["verify_error"] = (vr.error or "")[-800:]
             if primary_metric == "callgrind_instructions":
@@ -285,6 +323,7 @@ def optimize_once(
         max_delegations=max_delegations,
         max_worker_turns=max_worker_turns,
         max_measures=max_measures,
+        stacked_min_step=min_step if stacked else None,
     )
     focus_brief = None
     if focus_hint is not None:
@@ -294,6 +333,7 @@ def optimize_once(
             extraction_path,
             brief_mod.location(focus_hint),
             cwd=ws.repo_dir,
+            avoid=set(explored),
         )
         if fa.focus is None:
             emit("focus analysis unavailable; continuing without the brief")
@@ -430,6 +470,8 @@ def optimize_once(
     rel_cg = _relative_callgrind_improvement(baseline_cg, candidate_cg)
     rel_primary = rel_cg if primary_metric == "callgrind_instructions" else rel_wt
     gate_metric = primary_metric
+    total_primary = _total(candidate_wt, candidate_cg)
+    ref_label = reference.label if reference is not None else None
 
     if not candidate_vr.passed:
         revert = git.git_revert_all(ws.repo_dir, new_paths)
@@ -456,17 +498,21 @@ def optimize_once(
             candidate_measures=candidate_measures,
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
+            total_improvement=total_primary,
+            reference_label=ref_label,
         )
 
-    if rel_primary is None or rel_primary < threshold:
+    reason = _gate_rejection(
+        rel_primary,
+        total_primary if stacked else rel_primary,
+        threshold=threshold,
+        min_step=min_step if stacked else None,
+        label=_metric_label(gate_metric),
+    )
+    if reason is not None:
         # Review before reverting so read_source sees the patched code.
         patch_review = _review(accepted=False)
         revert = git.git_revert_all(ws.repo_dir, new_paths)
-        reason = (
-            f"{_metric_label(gate_metric)} improvement {rel_primary:.2%} is below threshold {threshold:.0%}"
-            if rel_primary is not None
-            else "could not compute improvement"
-        )
         return OptimizationResult(
             accepted=False,
             nodeid_or_extraction=str(extraction_path),
@@ -491,14 +537,19 @@ def optimize_once(
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
             review=patch_review,
+            total_improvement=total_primary,
+            reference_label=ref_label,
         )
 
     # Accept: review (advisory), then commit the changed files.
     patch_review = _review(accepted=True)
     changed_paths = _diff_paths(ws.repo_dir, diff)
+    stack_note = (
+        f"; -{total_primary:.0%} vs unchanged code" if total_primary is not None else ""
+    )
     commit_msg = (
         f"spinwright: optimize {extraction_path.name} "
-        f"(-{rel_primary:.0%} {_metric_label(gate_metric)})"
+        f"(-{rel_primary:.0%} {_metric_label(gate_metric)}{stack_note})"
     )
     sha = workspace_mod.commit(ws, changed_paths, commit_msg)
     return OptimizationResult(
@@ -524,7 +575,41 @@ def optimize_once(
         candidate_measures=candidate_measures,
         extraction_path=extraction_path,
         review=patch_review,
+        total_improvement=total_primary,
+        reference_label=ref_label,
     )
+
+
+def _gate_rejection(
+    step: float | None,
+    total: float | None,
+    *,
+    threshold: float,
+    min_step: float | None,
+    label: str,
+) -> str | None:
+    """Why the gate rejects a verified candidate, or None to accept.
+
+    ``step`` is the improvement over this attempt's baseline; ``total`` over
+    the unchanged code (equal to ``step`` when nothing is stacked below).
+    ``min_step`` is set only when earlier accepted patches are stacked."""
+    if step is None or total is None:
+        return "could not compute improvement"
+    if min_step is None:
+        if step < threshold:
+            return f"{label} improvement {step:.2%} is below threshold {threshold:.0%}"
+        return None
+    if total < threshold:
+        return (
+            f"{label} improvement vs the unchanged code {total:.2%} is below "
+            f"threshold {threshold:.0%} (this patch's step: {step:+.2%})"
+        )
+    if step < min_step:
+        return (
+            f"this patch's own {label} improvement {step:.2%} is below the "
+            f"minimum step {min_step:.0%} (vs the unchanged code: {total:.2%})"
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -819,6 +904,7 @@ def _build_system_prompt(
     max_delegations: int = 4,
     max_worker_turns: int = 20,
     max_measures: int = 2,
+    stacked_min_step: float | None = None,
 ) -> str:
     label = _metric_label(primary_metric)
     note = (
@@ -837,6 +923,15 @@ def _build_system_prompt(
         max_worker_turns=max_worker_turns,
         max_measures=max_measures,
     )
+    if stacked_min_step is not None:
+        base += (
+            "\n\nEarlier accepted patches are already applied. The threshold "
+            f"applies to the unchanged code (before any spinwright patch): the "
+            f"patched code must be at least {threshold:.0%} better than it, AND "
+            f"this patch must improve on the current state by at least "
+            f"{stacked_min_step:.0%}. Complementary patches that build on the "
+            "earlier ones are welcome."
+        )
     if focus_hint is not None:
         base += (
             "\n\nThe orchestrator picked a starting focus for you based on "

@@ -177,8 +177,13 @@ the baseline, at most `budget.max_candidate_measures` times, default 2). It deci
 to the worker with `delegate_to_worker`. The worker edits files (existing or
 new modules) and sanity-checks, and the supervisor inspects the returned diff,
 delegating fixes if needed (at most `budget.max_worker_delegations`, default
-4). Spinwright then remeasures and accepts if `improvement_threshold` (default
-20%) is met and `verify()` still passes; otherwise it reverts everything.
+4). Spinwright then remeasures and accepts if `verify()` still passes and the
+code is at least `improvement_threshold` (default 20%) faster than the
+*unchanged* code, i.e. before any spinwright patch. When earlier accepted
+patches are already applied, the new patch must also add at least
+`min_step_improvement` (default 5%) on its own, so stacked patches count
+together but a near-zero change can't ride on earlier gains. Otherwise it
+reverts everything.
 
 Whenever the candidate was measured with `verify()` passing, accepted or not,
 the supervisor also writes an **advisory review**: `recommend`, `neutral`, or
@@ -274,7 +279,8 @@ dir = "spinwright"           # where extracted harnesses live in the target repo
 slow_threshold_seconds = 0.001
 
 [measurement]
-improvement_threshold = 0.20
+improvement_threshold = 0.20   # vs the unchanged code
+min_step_improvement = 0.05    # each stacked patch's own step
 walltime_repeats = 3
 
 [budget]

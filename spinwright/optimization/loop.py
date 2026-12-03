@@ -16,6 +16,7 @@ from spinwright.optimization.optimize import (
     _dual_measure,
     optimize_once,
 )
+from spinwright.optimization import reference as reference_mod
 from spinwright.profiling import cprofile
 from spinwright.repo import venv as venv_mod
 from spinwright.repo.workspace import Workspace
@@ -134,6 +135,12 @@ def run_loop(
             failure_reason="baseline verify() failed before any iteration ran",
         )
 
+    # The gate's reference: the unchanged code. Measured separately only
+    # when HEAD already carries earlier accepted patches; otherwise it is
+    # this loop's initial baseline, used once a patch has been accepted.
+    reference = reference_mod.measure_unchanged(
+        ws, extraction_path, config, on_progress=emit
+    )
     iterations: list[OptimizationResult] = []
     accepted_indices: list[int] = []
     explored: list[str] = []
@@ -212,6 +219,15 @@ def run_loop(
             models=models,
             focus_hint=focus,
             on_progress=on_progress,
+            explored=tuple(explored),
+            reference=reference
+            or (
+                reference_mod.Reference(
+                    walltime=base_wt, callgrind=base_cg, label="unchanged code"
+                )
+                if accepted_indices
+                else None
+            ),
         )
         iterations.append(result)
         sup, wrk = attempt_tokens(result)

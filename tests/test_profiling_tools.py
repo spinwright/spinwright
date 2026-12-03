@@ -238,6 +238,53 @@ def test_call_tree_thresholds_and_caps(deep):
     assert "more functions omitted" in short["text"]
 
 
+def test_call_tree_expands_a_shared_function_under_its_largest_caller(tmp_path):
+    """big() has more total time than wrap(), its main caller (top also
+    calls it lightly), so it's placed before wrap; it must still be
+    expanded under wrap, not under the light direct edge from top."""
+    pkg = tmp_path / "sharedpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        textwrap.dedent(
+            """
+            def big(n):
+                total = 0
+                for i in range(n):
+                    total += i * i
+                return total
+
+
+            def wrap(n):
+                return big(n)
+
+
+            def top():
+                return wrap(200_000) + big(10_000)
+            """
+        ).lstrip("\n")
+    )
+    harness = tmp_path / "harness.py"
+    harness.write_text(
+        "from sharedpkg import top\n"
+        "def setup():\n    return {}\n"
+        "def run(state):\n    state['o'] = top()\n"
+        "def verify(state):\n    assert state['o'] > 0\n"
+    )
+    r = analysis.call_tree(PY, harness, cwd=tmp_path, iterations=3)
+    assert "error" not in r, r
+    lines = _tree_lines(r["text"])
+    expanded = [ln for ln in lines if "→" not in ln]  # skip back-references
+    wrap = next(i for i, ln in enumerate(expanded) if "] wrap (sharedpkg" in ln)
+    big = next(i for i, ln in enumerate(expanded) if "] big (sharedpkg" in ln)
+    assert big == wrap + 1
+
+    def col(ln: str) -> int:  # where the [id] starts = nesting depth
+        return ln.index("[")
+
+    assert col(expanded[big]) > col(expanded[wrap])  # nested under wrap
+    assert any("→ [" in ln and "big" in ln for ln in lines)  # top's edge
+
+
 def test_call_tree_errors_are_returned(deep):
     repo, harness = deep
     r = analysis.call_tree(PY, harness, "deeppkg.nope", cwd=repo, iterations=5)
@@ -308,6 +355,21 @@ def test_focus_no_descent_when_disabled(toy):
     assert "Call graph from outer (toypkg/__init__.py:" in a.text
     assert "[2] slow_sum (toypkg/__init__.py:1)" in a.text
     assert "out += slow_sum(range(200))" in a.text
+
+
+def test_focus_descent_stops_before_explored_functions(toy):
+    """A later loop iteration must not descend back onto a function an
+    earlier iteration already worked on."""
+    repo, harness = toy
+    start = brief.location(_outer_focus(repo))
+    first = brief.analyze_focus(PY, harness, start, cwd=repo)
+    assert first.focus.funcname == "slow_sum"
+    again = brief.analyze_focus(
+        PY, harness, start, cwd=repo, avoid={first.focus.explored_key}
+    )
+    assert again.focus.funcname == "outer" and again.chain == ["outer"]
+    assert "descent stopped before slow_sum" in again.text
+    assert "earlier iteration" in again.text
 
 
 def test_focus_no_descent_without_dominant_in_repo_callee(toy):
@@ -394,6 +456,9 @@ def test_optimize_cli_picks_focus_unless_disabled(monkeypatch, tmp_path, no_focu
         lambda *a, **k: ModelRoles.same(object(), "m"),
     )
     monkeypatch.setattr(cli_optimize, "_pick_focus", lambda *a: sentinel)
+    monkeypatch.setattr(
+        cli_optimize.reference_mod, "measure_unchanged", lambda *a, **k: None
+    )
     monkeypatch.setattr(
         cli_optimize.opt_mod,
         "optimize_once",

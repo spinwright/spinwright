@@ -38,7 +38,13 @@ class EligibilityConfig:
 
 @dataclass(frozen=True)
 class MeasurementConfig:
+    # Gate: the patched code must beat the UNCHANGED code (the workspace's
+    # base commit) by ``improvement_threshold``; when earlier accepted patches
+    # are stacked below this one, it must also improve on the state before it
+    # by at least ``min_step_improvement`` (so a near-zero change can't ride
+    # on earlier gains).
     improvement_threshold: float = 0.20
+    min_step_improvement: float = 0.05
     walltime_repeats: int = 3
     callgrind_path: str = "valgrind"
     autoscale_min_instructions: int = 1_000_000_000

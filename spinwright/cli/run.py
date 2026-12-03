@@ -124,13 +124,20 @@ def _print_loop_summary(loop_result: loop_mod.LoopResult) -> None:
         reason = (
             (it.rejection_reason or "").splitlines()[0] if it.rejection_reason else ""
         )
+        total = (
+            f"  vs_unchanged={it.total_improvement:+.2%}"
+            if it.total_improvement is not None
+            else ""
+        )
         review = f"  review={it.review.verdict}" if it.review is not None else ""
         focus = (
             f"  focus={it.focus.qualname or it.focus.funcname}"
             if it.focus is not None
             else ""
         )
-        print(f"  [{i + 1}] {label}  primary={delta}  reason={reason}{review}{focus}")
+        print(
+            f"  [{i + 1}] {label}  primary={delta}{total}  reason={reason}{review}{focus}"
+        )
 
 
 def _print_regression_summary(reg: regression_mod.RegressionResult) -> None:

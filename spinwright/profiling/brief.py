@@ -21,6 +21,7 @@ analysis has no text and no focus.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -67,18 +68,26 @@ def analyze_focus(
     *,
     cwd: Path,
     descend: bool = True,
+    avoid: Collection[str] = (),
 ) -> FocusAnalysis:
     """Analyze ``target`` (a ``file:line:funcname`` location or a dotted
-    qualname), descending into a dominant in-repo callee when ``descend``."""
+    qualname), descending into a dominant in-repo callee when ``descend``.
+    The descent stops before any callee whose location is in ``avoid``
+    (functions earlier loop iterations already worked on), so a new
+    iteration doesn't land on the same function again."""
     graph = analysis.call_graph(
         venv_python, extraction_path, target, cwd=cwd, limit=_GRAPH_LIMIT
     )
     if "error" in graph:
         return FocusAnalysis(text=None, focus=None)
     chain = [_short_name(graph)]
+    stopped_before: str | None = None
     for _ in range(MAX_DESCENT if descend else 0):
         callee = _dominant_in_repo_callee(graph)
         if callee is None:
+            break
+        if callee["location"] in avoid:
+            stopped_before = callee["function"]
             break
         sub = analysis.call_graph(
             venv_python,
@@ -111,6 +120,13 @@ def analyze_focus(
             "Focus descended (one in-repo callee dominated each step): "
             + " → ".join(chain)
             + ". The analysis below is for the final function."
+        )
+    if stopped_before is not None:
+        sections.append(
+            f"The descent stopped before {stopped_before}, which an earlier "
+            "iteration of this run already worked on (it still dominates the "
+            "time). Look for the remaining hot spots in the tree below, beyond "
+            "what was already changed there."
         )
     # The deep call tree below the focus (gprof2dot-style); fall back to the
     # one-level callers/callees if it fails.
