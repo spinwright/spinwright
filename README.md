@@ -225,6 +225,12 @@ Use it to keep CI runtime sane when the full suite is large.
 most-improved unaccepted attempt is committed so you can see what the model
 tried (handy when comparing models).
 
+`--format-command 'ruff format'` (or `[pr] format_command`) runs a
+formatter as the last step before the PR, with the workspace venv on `PATH`
+(use the repo's own entry point if it has one, e.g. `nox -s format`). The
+GitHub Action defaults to `ruff format`; local runs opt in. Formatting of the files spinwright changed is committed; anything
+else the formatter touches is reverted, and a failure doesn't block the PR.
+
 `run` prints `RUN_DIR=`, `SURVIVING_PATCHES=` and `PUBLISH=` lines at the end
 for scripts. It exits 0 when a patch survives or an `--always-publish` review
 commit was made, and 1 when nothing survives or the regression check fails.
@@ -362,6 +368,7 @@ tab). Useful inputs:
 | `worker_model` | blank ⇒ config default | e.g. `anthropic/claude-haiku-5-5`, `ollama/glm-5.2` |
 | `model` | blank | one spec for both roles (the two above take precedence) |
 | `always_publish` | false | Open a review PR even when no patch clears the gate |
+| `format_command` | `ruff format` | Formatter run on spinwright's changes before the PR; use the repo's own entry point if it has one (e.g. `nox -s format`), or `''` to skip |
 
 The reusable workflow also accepts `skip_regression` (default **true**, since
 full suites are slow and flaky in CI), `ollama_host` (self-hosted Ollama URL;

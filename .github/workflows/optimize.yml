@@ -54,6 +54,19 @@ on:
           tends to be slow and sometimes flaky in CI (network-dependent tests,
           large fixtures); the regression value is highest when run by humans
           on a clean dev box. Pass `false` to enable it.
+      format_command:
+        type: string
+        required: false
+        default: "ruff format"
+        description: |
+          Formatter to run after patches are integrated and before the PR is
+          opened. Default "ruff format"; use the repo's own entry point if it
+          has one (e.g. "nox -s format"), or "" to skip. Runs in the target
+          repo with the workspace venv (target + requirements/extras) first
+          on PATH, so a project-pinned ruff wins over the one this workflow
+          installs. Formatting of the files spinwright changed is committed;
+          other changes are reverted. A failure is logged but doesn't block
+          the PR.
       always_publish:
         type: boolean
         required: false
@@ -163,6 +176,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install '${{ inputs.spinwright_install_spec }}'
+          # For the default format_command ("ruff format"); a ruff installed
+          # in the workspace venv by the target's requirements takes precedence.
+          python -m pip install 'ruff==0.17.6'
 
       - name: Write spinwright.toml
         run: |
@@ -288,6 +304,9 @@ jobs:
           fi
           if [ "${{ inputs.always_publish }}" = "true" ]; then
             RUN_ARGS+=(--always-publish)
+          fi
+          if [ -n "${{ inputs.format_command }}" ]; then
+            RUN_ARGS+=(--format-command "${{ inputs.format_command }}")
           fi
           set +e
           spinwright run "${RUN_ARGS[@]}" | tee /tmp/run.out

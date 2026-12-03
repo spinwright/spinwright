@@ -31,7 +31,8 @@
 #     (the second line goes under `with:`; see the commented example there).
 #   - Other reusable-workflow inputs you can add under `with:`:
 #     `skip_regression` (default true), `python_version` (default "3.14"),
-#     `ollama_host`, `spinwright_install_spec`.
+#     `format_command` (default "ruff format"), `ollama_host`,
+#     `spinwright_install_spec`.
 
 name: spinwright
 
@@ -80,6 +81,11 @@ jobs:
       always_publish: ${{ inputs.always_publish }}
       # Self-hosted Ollama endpoint; omit to use Ollama Cloud.
       # ollama_host: 'http://10.0.0.5:11434'
+      # Formatter run on spinwright's changes before the PR. Default
+      # 'ruff format'; point it at the repo's own entry point if it has one
+      # (tools come from the workspace venv, e.g. via `requirements`), or ''
+      # to skip.
+      # format_command: 'nox -s format'
       # Run the full test suite after the loop (slow; off by default in CI).
       # skip_regression: false
       # Only when tracking an unreleased ref (see "Customization" above):

@@ -109,3 +109,22 @@ def test_run_exits_0_when_review_pr_published(stubbed, capsys):
     assert "PUBLISH=1" in out
     assert "SURVIVING_PATCHES=0" in out
     assert rc == 0
+
+
+@pytest.mark.parametrize("always_publish", [False, True])
+def test_run_formats_only_when_publishing(stubbed, monkeypatch, always_publish):
+    """--format-command runs after integration, and only when there is
+    something to publish (here: the --always-publish review commit)."""
+    from spinwright.repo import format as format_mod
+
+    calls = []
+
+    def fake(ws, command, *, since):
+        calls.append((command, since))
+        return format_mod.FormatResult(command=command, ran=True)
+
+    monkeypatch.setattr(cli_run.format_mod, "run_format", fake)
+    args = _args(stubbed, always_publish=always_publish)
+    args.format_command = "nox -s format"
+    cli_run.run(args, provider_factory=_factory)
+    assert calls == ([("nox -s format", "0" * 40)] if always_publish else [])

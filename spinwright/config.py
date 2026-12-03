@@ -91,6 +91,11 @@ class PRConfig:
     mode: Literal["local", "github_action"] = "local"
     base_branch: str = "main"
     branch_prefix: str = "spinwright/"
+    # Run after patches are integrated (and before the PR is built), in the
+    # workspace repo with the workspace venv on PATH, e.g. "ruff format" (the
+    # GitHub Action's default) or a repo entry point like "nox -s format".
+    # Formatting of files spinwright changed is committed; empty = skip.
+    format_command: str = ""
 
 
 @dataclass(frozen=True)

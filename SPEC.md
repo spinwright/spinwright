@@ -451,6 +451,7 @@ model = ""                     # shorthand for both roles
 mode = "local"                 # or "github_action"
 base_branch = "main"           # used by github_action mode
 branch_prefix = "spinwright/"  # workspace branch is <prefix>prep
+format_command = ""            # e.g. "ruff format"; run after integration (§10.5)
 ```
 
 ## 10. PR Format
@@ -487,6 +488,15 @@ When no patch survives and `--always-publish` is set (and not `--no-pr`), `pick_
 - `github_action`: requires `gh`; `git push -u origin <workspace branch>` then `gh pr create --title … --body-file PR.md --base {pr.base_branch} --head <branch>`. If `gh` is missing or the push fails, falls back to local with a recorded reason.
 
 The reusable GitHub workflow uses `local` mode and does the push/PR itself (§12.3).
+
+### 10.5 Formatting (`--format-command`)
+
+Last step on the branch before the PR is built, when there is something to publish (a surviving patch or a review commit): `spinwright run` runs `--format-command` (or `[pr] format_command`).
+- **Defaults:** the generic choice is `ruff format`, which is the GitHub Action's default. Repos with their own entry point should use it instead (static-frame: `nox -s format`). The CLI and config default is empty: local runs opt in.
+- **Where it runs:** in the workspace repo, with the workspace venv's `bin` first on `PATH` and `VIRTUAL_ENV` set, so project tools installed by `prep` (`requirements`, `extras`) resolve.
+- **What it keeps:** only changes to files spinwright's commits touched in this run, i.e. `git diff --name-only <HEAD at start>..HEAD`. Changes the formatter makes elsewhere are reverted, so an unformatted repo doesn't bloat the PR. The kept changes are committed as `spinwright: format (<command>)`.
+- **Failures:** a non-zero exit, a missing command or a timeout (600 s) reverts any partial changes and is reported in the log and `run_summary.json` (`metadata.format`). It never blocks the PR.
+- **Static-frame:** its stub overrides the default with `format_command: 'nox -s format'`, which runs `ruff check --select I --fix` and `ruff format`. That fixes, for example, the out-of-order imports patches tend to add.
 
 ## 11. CLI
 
@@ -541,6 +551,7 @@ Target repos copy the stub to `.github/workflows/spinwright.yml` and pin `@ref`;
 | `extras` | `""` | Extras for the editable install. |
 | `skip_regression` | `true` | Skip the post-loop suite run (CI suites are slow/flaky). |
 | `always_publish` | `false` | Publish a review PR when nothing is accepted (§10.3). |
+| `format_command` | `"ruff format"` | Formatter run on spinwright's changes before the PR; `""` skips. The workflow installs `ruff==0.17.6`, but a ruff in the workspace venv (from the target's requirements) takes precedence (§10.5). |
 | `supervisor_model` | `""` | Supervisor spec (`--supervisor-model`). |
 | `worker_model` | `""` | Worker spec (`--worker-model`). |
 | `model` | `""` | One spec for both roles (`--model`); role inputs take precedence; all blank ⇒ config/defaults. |
@@ -833,6 +844,9 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
 7. **Measure over more samples.** Two runs on one test show the cost effect but can't separate prompt effects on patch quality from run-to-run variance. Compare per-role tokens, delegations, worker rounds, gain, memory and review verdicts on 3–5 static-frame tests, ideally once next step 1 below (structured logging) lands. Also watch whether the supervisor, which can't benchmark, now profiles the patched code itself to estimate the gain (it profiled twice after delegating in run 2); that's useful, but adds supervisor tokens.
 
 ### Start here next time
+
+**Formatting step (2026-12-03).** `spinwright run --format-command` (Action input `format_command`, default `ruff format`; static-frame's stub sets `nox -s format`) runs the repo's formatter as the last step on the branch, keeping only spinwright's files (§10.5). I checked it against the scratch workspace's two reduce patches: it fixed patch 1's out-of-order import and reformatted the new helper, and reverted the formatter's changes to the harness files. The static-frame stub change is uncommitted there.
+
 
 **Gate against the unchanged code (2026-12-02, user decision).**
 - **The decision:** stacked patches count. The threshold stays at 20%, measured against the code before any spinwright patch. Each stacked patch must add at least 5% of its own (`min_step_improvement`). See §6.3.

@@ -17,6 +17,7 @@ from spinwright.optimization import loop as loop_mod
 from spinwright.optimization import regression as regression_mod
 from spinwright.pr import builder as pr_builder
 from spinwright.pr import publish as pr_publish
+from spinwright.repo import format as format_mod
 from spinwright.repo import venv as venv_mod
 
 
@@ -154,6 +155,22 @@ def _print_regression_summary(reg: regression_mod.RegressionResult) -> None:
             print(f"    {line}")
 
 
+def _print_format_summary(fmt: format_mod.FormatResult) -> None:
+    print()
+    print(f"Format: {fmt.command}")
+    if fmt.error:
+        print(f"  note: {fmt.error}")
+    elif fmt.commit_sha:
+        print(f"  committed {fmt.commit_sha[:12]}: {', '.join(fmt.formatted_paths)}")
+    else:
+        print("  no changes")
+    if fmt.reverted_paths:
+        print(
+            f"  reverted {len(fmt.reverted_paths)} formatter change(s) outside "
+            "spinwright's files"
+        )
+
+
 def _print_publish_summary(pub: pr_publish.PublishResult, run_dir: Path) -> None:
     print()
     print(f"PR mode: {pub.mode}")
@@ -244,6 +261,19 @@ def run(
 
     do_publish = surviving_patches > 0 or bool(review_attempts)
 
+    # Last step on the branch: the target repo's own formatter, limited to
+    # the files spinwright changed in this run (ws.base_sha is HEAD at start).
+    format_command = (
+        args.format_command
+        if getattr(args, "format_command", None) is not None
+        else cfg.pr.format_command
+    )
+    fmt: format_mod.FormatResult | None = None
+    if do_publish and format_command.strip():
+        _progress(f"formatting changed files: {format_command}")
+        fmt = format_mod.run_format(ws, format_command, since=ws.base_sha)
+        _print_format_summary(fmt)
+
     # PR assembly + publish
     run_id = run_log.make_run_id()
     runs_root = Path(args.runs_dir).expanduser()
@@ -278,6 +308,7 @@ def run(
                 "branch": ws.branch,
                 "base_sha": ws.base_sha,
                 "models": dict(zip(("supervisor", "worker"), models.specs)),
+                "format": vars(fmt) if fmt is not None else None,
             },
         )
         if do_publish:
@@ -304,6 +335,7 @@ def run(
                 "workspace": str(ws.root),
                 "extraction": str(extraction),
                 "models": dict(zip(("supervisor", "worker"), models.specs)),
+                "format": vars(fmt) if fmt is not None else None,
             },
         )
 

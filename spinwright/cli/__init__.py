@@ -191,6 +191,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_run.add_argument(
+        "--format-command",
+        metavar="CMD",
+        default=None,
+        help=(
+            "Run this formatter after patches are integrated, e.g. "
+            "'ruff format' (overrides [pr] format_command). Runs in the "
+            "workspace repo with the workspace venv on PATH; formatting of "
+            "the files spinwright changed is committed, other changes are "
+            "reverted. A failure is reported but doesn't block the PR."
+        ),
+    )
+    p_run.add_argument(
         "--runs-dir",
         default="./spinwright-runs",
         help="Directory for per-run artifact subdirectories.",
