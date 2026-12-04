@@ -1,0 +1,40 @@
+# First open-weight roster (2026-12-04): Ollama Cloud models only for the
+# supervisor and worker roles; a fixed Claude judge reviews every patch so
+# verdicts are comparable and no model grades itself (the judge may not
+# appear in any pair). Model ids are the bare library slugs (ollama.com/library).
+# Held back for a later round: hy4, inkling-2-small, mistral-large-4,
+# kimi-k3.1-pro.
+
+judge = "anthropic/claude-sonnet-5-5"
+
+# Single-model pairs.
+[[pair]]
+name = "glm"
+supervisor = "ollama/glm-5.4"
+worker = "ollama/glm-5.4"
+
+[[pair]]
+name = "ergo"
+supervisor = "ollama/ergo"
+worker = "ollama/ergo"
+
+[[pair]]
+name = "muse"
+supervisor = "ollama/muse-spark-open"
+worker = "ollama/muse-spark-open"
+
+# Large supervisor + fast/cheap worker.
+[[pair]]
+name = "glm+minimax"
+supervisor = "ollama/glm-5.4"
+worker = "ollama/minimax-m3.1-flash"
+
+[[pair]]
+name = "muse+mimo"
+supervisor = "ollama/muse-spark-open"
+worker = "ollama/mimo-v2.6-flash"
+
+[[pair]]
+name = "ergo+beam"
+supervisor = "ollama/ergo"
+worker = "ollama/beam"

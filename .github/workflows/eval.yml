@@ -1,0 +1,214 @@
+name: spinwright eval
+
+# Model-pair evals (SPEC §20): run a pinned benchmark suite against a roster
+# of (supervisor, worker) pairs, one job per (case, pair, repeat), on Linux so
+# the Callgrind gate is deterministic. A fixed judge model reviews every
+# patch. The `report` job aggregates all cells into the job summary and an
+# `eval-report` artifact.
+#
+# spinwright is installed from this checkout (`pip install .`), so an eval
+# measures exactly the dispatched ref.
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Suite directory."
+        required: true
+        default: "evals/suites/sf-2026-12"
+      pairs:
+        description: "Pairs (roster) TOML."
+        required: true
+        default: "evals/pairs/ollama-2026-12.toml"
+      repeats:
+        description: "Runs per (case, pair)."
+        required: false
+        default: "1"
+      cases:
+        description: "Comma-separated case ids (blank = all)."
+        required: false
+        default: ""
+      only_pairs:
+        description: "Comma-separated pair names (blank = all)."
+        required: false
+        default: ""
+      max_parallel:
+        description: "Concurrent cells (provider rate limits)."
+        required: false
+        default: "4"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      python: ${{ steps.matrix.outputs.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install spinwright
+        run: python -m pip install .
+      - name: Preflight (one tool call per model)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: spinwright eval preflight --pairs "${{ inputs.pairs }}" --out preflight.json
+      - name: Build matrix
+        id: matrix
+        run: |
+          spinwright eval matrix --suite "${{ inputs.suite }}" --pairs "${{ inputs.pairs }}" \
+            --repeats "${{ inputs.repeats }}" --cases "${{ inputs.cases }}" \
+            --only-pairs "${{ inputs.only_pairs }}" --preflight preflight.json \
+            > matrix.json
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+          echo "python=$(python -c "from spinwright.evals import suite; print(suite.load('${{ inputs.suite }}').python or '3.14')")" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Preflight"
+            python - <<'EOF'
+          import json
+          for r in json.load(open("preflight.json")):
+              print(f"- {'✅' if r['ok'] else '❌'} `{r['model']}`: {r['detail']}")
+          EOF
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preflight
+          path: preflight.json
+
+  cell:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ needs.plan.outputs.python }}
+
+      # Same valgrind caching as optimize.yml (a composite action can't be
+      # shared with it: optimize.yml is called from other repos).
+      - name: Valgrind cache key
+        id: valgrind-key
+        run: |
+          echo "key=valgrind-${{ runner.os }}-${{ runner.arch }}-${ImageOS:-unknown}-libc6-$(dpkg-query -W -f='${Version}' libc6)-v1" >> "$GITHUB_OUTPUT"
+      - name: Restore valgrind packages
+        id: valgrind-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/valgrind-debs
+          key: ${{ steps.valgrind-key.outputs.key }}
+      - name: Install valgrind
+        run: |
+          sudo rm -f /var/lib/man-db/auto-update
+          if ls ~/valgrind-debs/*.deb >/dev/null 2>&1 \
+              && sudo dpkg -i ~/valgrind-debs/*.deb; then
+            echo "valgrind installed from cache"
+          else
+            sudo apt-get update
+            sudo apt-get clean
+            sudo apt-get install -y --no-install-recommends valgrind
+            mkdir -p ~/valgrind-debs
+            cp /var/cache/apt/archives/*.deb ~/valgrind-debs/ 2>/dev/null || true
+          fi
+          valgrind --version
+      - name: Save valgrind packages
+        if: steps.valgrind-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/valgrind-debs
+          key: ${{ steps.valgrind-key.outputs.key }}
+
+      # pip's download cache serves installing spinwright and the target's
+      # dependencies (run-cell preps the workspace venv). The key tracks the
+      # suite, whose commit pins the target's dependencies.
+      - name: Restore pip cache
+        id: pip-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-eval-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles(format('{0}/suite.toml', inputs.suite), 'pyproject.toml') }}-v1
+          restore-keys: |
+            pip-eval-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup-python.outputs.python-version }}-
+
+      - name: Install spinwright
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          python -m pip install 'ruff==0.17.6'
+
+      - name: Run cell
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          spinwright eval run-cell --suite "${{ inputs.suite }}" \
+            --case "${{ matrix.case }}" --pairs "${{ inputs.pairs }}" \
+            --pair "${{ matrix.pair }}" --repeat "${{ matrix.repeat }}" \
+            --workspace /tmp/sw-eval-ws --out "cell-out/${{ matrix.id }}"
+
+      # Saved after run-cell (its prep is the last pip install), only when
+      # this key missed; parallel cells race to save the same key, and the
+      # losers' save simply fails (ignored).
+      - name: Save pip cache
+        if: always() && steps.pip-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ steps.pip-cache.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cell-${{ matrix.id }}
+          path: cell-out/
+          if-no-files-found: warn
+
+  report:
+    needs: [plan, cell]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install spinwright
+        run: python -m pip install .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cell-*
+          path: results
+      - name: Report
+        run: |
+          spinwright eval report results --prices evals/prices.toml --out report \
+            > /dev/null
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p report/cells
+          cp -r results/* report/cells/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: report/

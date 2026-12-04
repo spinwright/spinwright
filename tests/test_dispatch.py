@@ -280,7 +280,7 @@ def test_max_turns_caps_loop():
 def test_unrecognized_stop_reason_exits_loop():
     client = FakeClient()
     client.messages.queue(
-        FakeMessage(content=[FakeText(text="hit cap")], stop_reason="max_tokens")
+        FakeMessage(content=[FakeText(text="no")], stop_reason="refusal")
     )
     result = run_conversation(
         client,
@@ -289,8 +289,55 @@ def test_unrecognized_stop_reason_exits_loop():
         initial_user_message="x",
         tools=[],
     )
+    assert result.stop_reason == "refusal"
+    assert result.final_text == "no"
+
+
+def test_max_tokens_retries_the_turn_with_a_larger_cap():
+    """A reasoning model can spend the whole output cap on hidden thinking
+    and return nothing; the turn is retried with a doubled cap, and the
+    truncated reply is not replayed."""
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(content=[], stop_reason="max_tokens"),
+        FakeMessage(content=[FakeText(text="cut")], stop_reason="max_tokens"),
+        FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
+    )
+    result = run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="x",
+        tools=[],
+        max_tokens=1000,
+    )
+    assert result.stop_reason == "end_turn"
+    assert result.final_text == "done"
+    caps = [c["max_tokens"] for c in client.messages.calls]
+    assert caps == [1000, 2000, 4000]
+    # every retry re-sends just the user message, not the truncated replies
+    assert all(len(c["messages"]) == 1 for c in client.messages.calls)
+    assert sum(1 for t in result.turns if t.role == "assistant") == 3
+
+
+def test_max_tokens_at_the_ceiling_ends_the_conversation():
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(content=[FakeText(text="hit cap")], stop_reason="max_tokens"),
+        FakeMessage(content=[FakeText(text="hit cap")], stop_reason="max_tokens"),
+    )
+    result = run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="x",
+        tools=[],
+        max_tokens=1000,
+        max_tokens_ceiling=2000,
+    )
     assert result.stop_reason == "max_tokens"
     assert result.final_text == "hit cap"
+    assert [c["max_tokens"] for c in client.messages.calls] == [1000, 2000]
 
 
 def test_tool_use_stop_with_no_tool_blocks_raises():

@@ -1,0 +1,51 @@
+# USD per 1M tokens, from each model's ollama.com/library page (checked
+# 2026-12-04). `cache_read` defaults to `input` when absent. Used by
+# `spinwright eval report --prices`; the judge's tokens are not costed.
+# Update when prices change; past reports aren't recomputed.
+
+[models."ollama/glm-5.4"]
+input = 1.40
+output = 4.40
+
+[models."ollama/ergo"]
+input = 1.10
+output = 3.30
+
+[models."ollama/muse-spark-open"]
+input = 1.25
+output = 4.25
+
+[models."ollama/minimax-m3.1-flash"]
+input = 0.15
+cache_read = 0.015
+output = 0.60
+
+[models."ollama/mimo-v2.6-flash"]
+input = 0.14
+cache_read = 0.0028
+output = 0.28
+
+[models."ollama/beam"]
+input = 0.125
+cache_read = 0.015
+output = 0.40
+
+[models."ollama/kimi-k3.1-pro"]
+input = 2.00
+cache_read = 0.20
+output = 10.00
+
+[models."ollama/hy4"]
+input = 0.834
+cache_read = 0.042
+output = 2.501
+
+[models."ollama/inkling-2-small"]
+input = 0.30
+cache_read = 0.03
+output = 1.00
+
+[models."ollama/mistral-large-4"]
+input = 0.70
+cache_read = 0.07
+output = 2.10

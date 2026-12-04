@@ -72,6 +72,7 @@ def run_conversation(
     tools: list[ToolDefinition],
     max_turns: int = 30,
     max_tokens: int = 8192,
+    max_tokens_ceiling: int = 32768,
     cache_static_prefix: bool = True,
     on_progress: Callable[[str], None] | None = None,
 ) -> ConversationResult:
@@ -115,6 +116,11 @@ def run_conversation(
     tool_calls: list[dict] = []
 
     result = ConversationResult(stop_reason="unknown", turns=turns, final_text="")
+    # Output cap for the next request. Reasoning models spend hidden thinking
+    # tokens inside it, so a reply can hit the cap with nothing visible; such
+    # a turn is retried with a doubled cap (up to ``max_tokens_ceiling``)
+    # instead of ending the conversation.
+    cap = max_tokens
 
     for turn_no in range(1, max_turns + 1):
         response = provider.create_message(
@@ -122,7 +128,7 @@ def run_conversation(
             system=system_payload,
             messages=messages,
             tools=tools_payload,
-            max_tokens=max_tokens,
+            max_tokens=cap,
             cache_static_prefix=cache_static_prefix,
         )
         assistant_content = response.content
@@ -147,6 +153,15 @@ def run_conversation(
 
         if response.stop_reason == "end_turn":
             break
+
+        if response.stop_reason == "max_tokens" and cap < max_tokens_ceiling:
+            # A truncated reply can't be replayed (it may hold a half-written
+            # tool call), so drop it and re-ask with more room. Its tokens are
+            # still counted and its turn still recorded.
+            messages.pop()
+            cap = min(cap * 2, max_tokens_ceiling)
+            emit(f"output hit the token cap; retrying the turn with max_tokens={cap}")
+            continue
 
         if response.stop_reason != "tool_use":
             # max_tokens, refusal, pause_turn, etc. — surface and exit.

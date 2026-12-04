@@ -102,6 +102,7 @@ spinwright/
 ├── pr/
 │   ├── builder.py         # PR title + body rendering (§10)
 │   └── publish.py         # local / github_action publish; review-attempt commit
+├── evals/               # model-pair evals: suite, cell, report, freeze, preflight (§20)
 ├── profiling/
 │   ├── cprofile.py        # cProfile wrapper + structured summary
 │   ├── analysis.py        # line_profile / call_graph / sampling_profile (supervisor tools)
@@ -126,7 +127,7 @@ spinwright/
   2. **Optimization** (`optimization/optimize.py`) — given a focus function, the supervisor analyzes and calls `delegate_to_worker`; each call runs a separate worker conversation that edits and sanity-checks (§7.2).
   3. **Patch review** (`optimization/review.py`) — the supervisor judges a measured patch (§7.6).
 - Tool results are sent back to the model as JSON (`json.dumps(indent=2)`), unsummarized. Tool exceptions are returned to the model as `is_error` results rather than aborting.
-- Per-conversation turn cap is `budget.max_extraction_turns` (default 100), except delegated optimization-worker conversations, which are capped at `budget.max_worker_turns` (default 20) model rounds; `max_tokens` per response is 8192.
+- Per-conversation turn cap is `budget.max_extraction_turns` (default 100), except delegated optimization-worker conversations, which are capped at `budget.max_worker_turns` (default 20) model rounds; `max_tokens` per response starts at 8192. A reply that hits the cap is dropped (never replayed) and the turn is retried with the cap doubled, up to 32,768 (`run_conversation(max_tokens_ceiling=…)`). Reasoning models count hidden thinking inside the cap: on 2026-12-04, `glm-5.4` spent a whole 8,192-token reply on reasoning with no visible output, and the supervisor conversation ended before delegating anything. Only a reply truncated at the ceiling ends the conversation.
 - Budgets (tokens, wall clock, iterations) are checked by the loop **between** optimization iterations; an in-flight conversation is not interrupted.
 
 ### 4.2 Model Selection
@@ -562,6 +563,7 @@ spinwright optimize <ws> --extraction NAME [--no-focus] [MODEL FLAGS] [--config 
 spinwright run <ws> --extraction NAME [MODEL FLAGS] [--config F]
                [--skip-regression] [--test-path P]... [--no-pr] [--always-publish]
                [--runs-dir ./spinwright-runs]
+spinwright eval preflight|matrix|run-cell|report|freeze ...   (§20)
 
 MODEL FLAGS: [--supervisor-model SPEC] [--worker-model SPEC] [--model SPEC]
 ```
@@ -1011,8 +1013,8 @@ Scratch state (2026-12-02):
 
 ### Suggested next steps
 
-1. **Make model evaluation systematic** (M6 logging): per-turn JSONL logs; per-role and per-model token and cost accounting (OpenRouter returns `cost`; Anthropic and OpenAI need a price table); retained profiler output; and a `report` command tabulating runs by (supervisor, worker) × test. This is the basis for the prompt tuning above and for choosing default pairings.
-2. **Evaluate pairings on static-frame:** Opus+Haiku (default), Opus+`ollama/glm-5.2`, Sonnet+Haiku, and single-model Opus as a control. Revisit whether the reviews should ever gate (§16 Q6).
+1. ~~**Make model evaluation systematic**~~ *Partly done 2026-12-04: `spinwright eval` (§20) has suites, pairs, a fixed judge, per-role tokens, a price table and a report. Per-turn JSONL logs remain.* (M6 logging): per-turn JSONL logs; per-role and per-model token and cost accounting (OpenRouter returns `cost`; Anthropic and OpenAI need a price table); retained profiler output; and a `report` command tabulating runs by (supervisor, worker) × test. This is the basis for the prompt tuning above and for choosing default pairings.
+2. **Evaluate pairings on static-frame** (now: run `eval.yml` with `evals/pairs/ollama-2026-12.toml`, §20): Opus+Haiku (default), Opus+`ollama/glm-5.2`, Sonnet+Haiku, and single-model Opus as a control. Revisit whether the reviews should ever gate (§16 Q6).
 3. **Reduce cost per run:**
    - Extraction reuse keyed on the test file's SHA.
    - Baseline caching.
@@ -1020,3 +1022,138 @@ Scratch state (2026-12-02):
    - A cheap model summarizing large tool outputs before they reach the supervisor (§18).
 4. **Revisit loop defaults** once there's per-model data: `max_patches_proposed`, wall clock, `max_worker_delegations`, and whether the wall-time fallback should use a stricter threshold.
 5. **Improve search quality:** line_profiler-driven depth-first descent (§18), then LLM candidate ranking with iteration over the top K candidates.
+
+## 20. Evals (model pairs)
+
+**Purpose:** compare (supervisor, worker) model pairs, starting with open-weight models on Ollama Cloud, on a fixed benchmark. One-off runs can't separate model quality from run-to-run variance. Added 2026-12-04.
+
+**User decisions:**
+- **Runs in a GHA matrix** on Linux, so the Callgrind gate is deterministic.
+- **Suites pin a changeset and frozen harnesses**, so every pair optimizes identical code and extraction variance is excluded.
+- **A fixed Claude judge** reviews every patch: `anthropic/claude-opus-5-5`, or `claude-sonnet-5-5` for less cost. The judge may not appear in any pair.
+- **The first roster is open-weight only**; the judge is the only Anthropic model.
+
+### 20.1 Suites (`evals/suites/<name>/`)
+
+`suite.toml` holds:
+- `name`, `repo` (a public clone URL) and `commit` (a full SHA);
+- `python`, `requirements`, `extras` (for prep);
+- `[config]`: spinwright config overrides, the same sections as `spinwright.toml`, fixed for comparability;
+- `[[case]]` entries: `id`, `nodeid`, `harness` (a path under `harnesses/`), `regression` (pytest paths; the default is the test's file).
+
+Harness `.NOTES.md` files sit next to the harnesses.
+
+Loading is strict (`evals/suite.py`): unknown keys, missing harnesses, duplicate ids, a non-SHA commit and bad config all raise.
+
+`suite_hash` (16 hex chars) covers `suite.toml` and every harness and NOTES file. It is recorded in each result, and `eval report` refuses to mix hashes without `--allow-mixed`.
+
+**Suites are never edited in place.** When the target moves on, freeze a new one:
+
+`spinwright eval freeze <ws> --suite evals/suites/<new> --name <new> --case NODEID... [--repo URL] [--python] [-r FILE] [--config-file F]`
+
+- `<ws>`'s code must be its unchanged commit; only corpus harnesses may differ.
+- Each harness must pass its sanity check and take at least `min_run_seconds` per `run()`.
+- A failed freeze removes what it wrote.
+
+**`sf-2026-12`:** static-frame `35625b55` (master on 2026-12-04, the commit PR #1215 ran on).
+- **Cases:** `pivot_core_b` (the 31 ms harness from #1215's CI run), `reduce_to_frame_a1` and `frame_group_c` (harnesses from the scratch workspace).
+- **Config:** single-shot, `nox -s format`, ruff lint.
+- **Left out:**
+  - `pivot_core_a`: its old harness runs 0.12 ms, below the 1 ms minimum;
+  - `type_blocks_group_d`: no harness. Extract it (and re-extract `pivot_core_a`) at this commit for a later suite.
+
+### 20.2 Rosters (`evals/pairs/<name>.toml`)
+
+A roster has `judge` plus `[[pair]]` entries (`name`, `supervisor`, `worker`).
+
+`ollama-2026-12`, all models from ollama.com/library on 2026-12-04, using the bare slugs:
+
+| pair | supervisor | worker |
+|---|---|---|
+| `glm` | `glm-5.4` | same |
+| `ergo` | `ergo` | same |
+| `muse` | `muse-spark-open` | same |
+| `glm+minimax` | `glm-5.4` | `minimax-m3.1-flash` |
+| `muse+mimo` | `muse-spark-open` | `mimo-v2.6-flash` |
+| `ergo+beam` | `ergo` | `beam` |
+
+Held back for a later round: `hy4`, `inkling-2-small`, `mistral-large-4` and `kimi-k3.1-pro`.
+
+`evals/prices.toml` has each model's USD per 1M tokens (input, cache read, output) from its library page. The judge's tokens are not costed.
+
+### 20.3 Commands
+
+| Command | What it does |
+|---|---|
+| `eval preflight --pairs P [--out F]` | One tool-calling round trip per distinct model, judge included, through our providers. Catches bad slugs and keys, missing tool calling, and response quirks. Exits 1 if the judge fails. |
+| `eval matrix --suite S --pairs P [--repeats N] [--cases a,b] [--only-pairs x,y] [--preflight F] [--max-cells 256]` | Prints `{"include": [cells]}` for a GHA matrix. Cases are outermost; pairs using a model that failed preflight are dropped. |
+| `eval run-cell --suite S --case ID (--pairs P --pair NAME \| --supervisor-model/--worker-model/--judge-model) [--repeat K] [--workspace WS] --out DIR` | Runs one cell (§20.4). Exits 0 even when the cell errored. Trailers: `CELL=… STATUS=… SUCCESS=… GAIN=… ERROR_KIND=…`, `CELL_JSON=…`. |
+| `eval report RESULTS... [--prices F] [--out DIR] [--allow-mixed]` | Writes `report.md` (by pair, pair × case, errors) and `cells.csv` (one row per cell). |
+
+### 20.4 A cell (`evals/cell.py`)
+
+1. **Workspace:**
+   - A prepped `--workspace` is force-reset to the suite commit on branch `spinwright/eval-<cell id>`. Untracked files are cleaned; ignored files are kept.
+   - Otherwise one is cloned and prepped at the commit.
+2. **Harness:** the case's frozen harness (and NOTES) is copied into the corpus dir and committed as `spinwright@localhost`. The unchanged code is therefore the suite commit, and `base_sha` is the harness commit.
+3. **Loop:** `run_loop` with `make_roles(supervisor, worker)` and the suite's config. It is exactly `spinwright run`'s path, without the PR.
+4. **Regression:** `run_regression_check` on the case's `regression` paths when a patch was accepted.
+5. **Judge:**
+   - Every iteration the pair's own reviewer saw (measured, verify passing, with a diff) is re-reviewed by the judge through `review_patch(gating=False)`.
+   - The pair's review stays the production gate. The judge's verdict is only for scoring.
+   - On rejected patches, the judge's `read_source` sees the reverted tree; the diff is in its prompt.
+6. **Outputs:**
+   - `cell.json`, holding:
+     - identity: suite name, hash and commit; the cell; the spinwright version and git SHA;
+     - `status` (`ok`/`error`), `error_kind`, `stage`, `stop_reason`;
+     - `accepted` (surviving), `success`, `regression`, `best` (the best iteration's summary);
+     - `iterations[]`: gains, pair review, judge verdict and text, supervisor rounds, tool calls by name, delegations, worker rounds, snapshots, peak memory;
+     - `tokens` per role (supervisor incl. its review, worker, judge), each split into input, output, cache read and cache create;
+     - `elapsed_seconds`.
+   - `run/run_summary.json`.
+   - `diff.patch`.
+
+**Errors never raise.** Any exception (model construction, workspace, loop, provider) becomes `status="error"`, with the stage and an `error_kind` from `classify_error`: `context_length`, `rate_limit`, `auth`, `model_not_found`, `timeout`, `provider`, `baseline` or `other`. A failed judge review is recorded as verdict `error` and doesn't fail the cell.
+
+### 20.5 Scoring
+
+- **success** = a patch survived the gate and the regression check, and the judge didn't say `not_recommended`.
+- **gain** = the best measured primary-metric improvement of any attempt, accepted or not.
+- **Report per pair:**
+  - success and accepted counts;
+  - median and best gain over `ok` cells;
+  - judge recommend/neutral/not counts;
+  - errors by kind;
+  - median tokens per role (input + output + cache read);
+  - median minutes and median cost.
+
+  Pairs are sorted by success rate, then median gain.
+
+### 20.6 GHA (`.github/workflows/eval.yml`, `workflow_dispatch`)
+
+**Inputs:** `suite`, `pairs`, `repeats`, `cases`, `only_pairs`, `max_parallel` (default 4).
+
+**Jobs:**
+- **`plan`:** installs spinwright from the checked-out ref, runs preflight (results go in the job summary), then `eval matrix --preflight`.
+- **`cell`:**
+  - matrix, `fail-fast: false`, 60 min;
+  - valgrind (a copy of `optimize.yml`'s cache steps), and a pip cache keyed on the suite;
+  - `pip install .` plus ruff;
+  - `eval run-cell --workspace /tmp/sw-eval-ws`;
+  - uploads `cell-<id>` artifacts.
+- **`report`:** runs `if: always()`. It downloads `cell-*`, runs `eval report --prices evals/prices.toml`, and writes the job summary plus an `eval-report` artifact.
+
+**Secrets:** `OLLAMA_API_KEY` for the pairs and `ANTHROPIC_API_KEY` for the judge. `OPENAI_API_KEY` and `OPENROUTER_API_KEY` are passed through for later rosters.
+
+**First full eval:** 6 pairs × 3 cases × 2 repeats = 36 cells.
+
+**Status (2026-12-04):**
+- A live preflight passed for all 7 models (judge + 6), at 1–7 s each.
+- **Local smoke cells** (`pivot_core_b`, `glm`; macOS, so a wall-time gate):
+  - **r1:** the harness ran correctly end to end, but the cell scored 0. glm-5.4's supervisor spent a whole 8,192-token reply on hidden reasoning (7 rounds, 29.5k output tokens) and the conversation ended without delegating. This led to the `max_tokens` retry in dispatch (§4.1).
+  - **r2**, with the retry:
+    - The retry worked: a reply that hit 8,192 completed at 16,384.
+    - The supervisor delegated twice. The first worker used all 20 rounds, including 13 `run_python` calls, despite the prompt's no-benchmarking rule.
+    - The pair's own glm-5.4 reviewer was re-reading source in a loop when a network drop hung the request. The cell was killed after 35 min, so no result.
+  - **The hang:** providers use the SDKs' default request timeout (600 s, with retries). A dropped connection can stall a cell for ~30 min; on GHA the cell's 60-min job timeout bounds it.
+- The GHA workflow has not run yet.

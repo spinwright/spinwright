@@ -343,6 +343,22 @@ spinwright run      "$WS" --extraction "$STEM" --test-path static_frame/test/uni
 cat ./spinwright-runs/run_*/PR.md
 ```
 
+## Evaluating models
+
+`spinwright eval` compares (supervisor, worker) model pairs on a fixed benchmark. See SPEC §20 for the details.
+
+- **A suite** (`evals/suites/<name>/`) pins a target repo commit and carries frozen extraction harnesses, so every pair optimizes identical code.
+- **A roster** (`evals/pairs/<name>.toml`) lists the pairs and a fixed judge model, which re-reviews every patch so verdicts are comparable.
+
+```bash
+spinwright eval preflight --pairs evals/pairs/ollama-2026-12.toml     # one tool call per model
+spinwright eval run-cell --suite evals/suites/sf-2026-12 --case pivot_core_b \
+    --pairs evals/pairs/ollama-2026-12.toml --pair glm --out results/pivot_core_b--glm--r1
+spinwright eval report results --prices evals/prices.toml --out report
+```
+
+The full matrix runs in GitHub Actions. Trigger the **spinwright eval** workflow (`.github/workflows/eval.yml`) with a suite, a roster and a number of repeats. It needs `OLLAMA_API_KEY`, plus `ANTHROPIC_API_KEY` for a Claude judge. To build a new suite when the target moves on, use `spinwright eval freeze <workspace> --suite evals/suites/<new> --name <new> --case NODEID...`.
+
 ## Development
 
 ```sh

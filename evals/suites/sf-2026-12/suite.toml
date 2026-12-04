@@ -1,0 +1,30 @@
+name = "sf-2026-12"
+repo = "https://github.com/static-frame/static-frame.git"
+commit = "35625b559aade704c1d62cd6ff4f5fdf997034c3"  # the changeset this suite is defined against
+python = "3.14"
+requirements = ["requirements-dev-3_14.txt"]
+extras = []
+
+# Fixed for comparability across pairs (matches the static-frame Action's
+# settings: single-shot, nox format, ruff lint).
+[config]
+budget = { max_patches_proposed = 1, tokens_per_run = 2_000_000, max_wall_clock_minutes = 20 }
+pr = { format_command = "nox -s format", lint_command = "ruff check --output-format concise" }
+
+[[case]]
+id = "pivot_core_b"
+nodeid = "static_frame/test/unit/test_pivot.py::TestUnit::test_pivot_core_b"
+harness = "harnesses/static_frame_test_unit_test_pivot__TestUnit__test_pivot_core_b.py"
+regression = ["static_frame/test/unit/test_pivot.py"]
+
+[[case]]
+id = "reduce_to_frame_a1"
+nodeid = "static_frame/test/unit/test_reduce.py::test_reduce_to_frame_a1"
+harness = "harnesses/static_frame_test_unit_test_reduce__test_reduce_to_frame_a1.py"
+regression = ["static_frame/test/unit/test_reduce.py"]
+
+[[case]]
+id = "frame_group_c"
+nodeid = "static_frame/test/unit/test_frame_iter.py::TestUnit::test_frame_group_c"
+harness = "harnesses/static_frame_test_unit_test_frame_iter__TestUnit__test_frame_group_c.py"
+regression = ["static_frame/test/unit/test_frame_iter.py"]

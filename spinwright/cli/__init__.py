@@ -252,6 +252,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_model_args(p_optimize)
 
+    from spinwright.cli import eval as eval_cli
+
+    eval_cli.add_parser(sub)
     return parser
 
 
@@ -310,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
         from spinwright.cli import run
 
         return run.run(args)
+    if args.command == "eval":
+        from spinwright.cli import eval as eval_cli
+
+        return eval_cli.run(args)
 
     parser.error(f"unknown command: {args.command}")
     return 2
