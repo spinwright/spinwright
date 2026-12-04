@@ -172,3 +172,39 @@ def test_run_cell_records_errors_instead_of_raising(tmp_path: Path):
     )  # fmt: skip
     assert out2.status == "error"
     assert out2.data["error"]
+
+
+def test_run_cell_records_a_timeout(tmp_path: Path, monkeypatch):
+    d = tmp_path / "suite"
+    (d / "h").mkdir(parents=True)
+    (d / "h" / "bench.py").write_text("def run(state): pass\n")
+    (d / "suite.toml").write_text(
+        'name = "t"\nrepo = "https://example.com/t.git"\n'
+        f'commit = "{"a" * 40}"\n'
+        '[[case]]\nid = "c"\nnodeid = "t.py::test_c"\nharness = "h/bench.py"\n'
+    )
+    suite = suite_mod.load(d)
+
+    def slow_prep(*args, **kwargs):
+        import time
+
+        time.sleep(5)
+
+    monkeypatch.setattr(cell_mod, "prepare_workspace", slow_prep)
+    cell = Cell(
+        case="c", pair="p", supervisor="ollama/a", worker="ollama/b",
+        judge="anthropic/j", repeat=1, id="c--p--r1",
+    )  # fmt: skip
+    out = cell_mod.run_cell(
+        suite,
+        cell,
+        tmp_path / "out",
+        provider_factory=lambda spec: (FakeClient(), "fake-model"),
+        timeout_minutes=0.005,  # 0.3 s
+        emit=lambda m: None,
+    )
+    assert out.status == "error"
+    assert out.data["error_kind"] == "timeout"
+    assert "stage workspace" in out.data["error"]
+    assert out.data["elapsed_seconds"] < 3
+    assert json.loads((tmp_path / "out" / "cell.json").read_text())["status"] == "error"

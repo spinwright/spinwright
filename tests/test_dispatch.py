@@ -419,3 +419,62 @@ def test_tool_result_dict_output_is_json_serialized():
     assert tr["type"] == "tool_result"
     assert tr.get("is_error") is not True
     assert '"answer": 42' in tr["content"]
+
+
+def test_deadline_ends_the_conversation_before_the_next_request():
+    import time
+
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(
+            content=[FakeToolUse(id="tu_1", name="noop", input={})],
+            stop_reason="tool_use",
+        )
+    )
+    deadline = time.monotonic() + 0.2
+
+    def slow(_):
+        time.sleep(0.3)
+        return "ok"
+
+    result = run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="start",
+        tools=[_tool("noop", slow)],
+        max_turns=10,
+        deadline=deadline,
+    )
+    assert result.stop_reason == "deadline"
+    assert len(client.messages.calls) == 1
+
+
+def test_wrap_up_note_is_appended_once_near_the_turn_limit():
+    client = FakeClient()
+    for i in range(4):
+        client.messages.queue(
+            FakeMessage(
+                content=[FakeToolUse(id=f"tu_{i}", name="noop", input={})],
+                stop_reason="tool_use",
+            )
+        )
+    result = run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="start",
+        tools=[_tool("noop", lambda _: "ok")],
+        max_turns=4,
+        wrap_up_note="submit now",
+        wrap_up_turns=2,
+    )
+    assert result.stop_reason == "max_turns"
+
+    def last_tool_result(call):
+        return call["messages"][-1]["content"][-1]["content"]
+
+    calls = client.messages.calls
+    assert "submit now" not in last_tool_result(calls[1])  # 3 requests left
+    assert last_tool_result(calls[2]).endswith("[orchestrator] submit now")
+    assert "submit now" not in last_tool_result(calls[3])  # only once

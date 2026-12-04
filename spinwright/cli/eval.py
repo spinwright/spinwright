@@ -4,7 +4,7 @@ eval preflight --pairs P.toml [--out preflight.json]
 eval matrix    --suite DIR --pairs P.toml [--repeats N] [--cases a,b]
                [--only-pairs x,y] [--preflight preflight.json]
 eval run-cell  --suite DIR --case ID --pair NAME --pairs P.toml
-               [--repeat K] [--workspace WS] --out DIR
+               [--repeat K] [--workspace WS] [--timeout-minutes M] --out DIR
                (or --supervisor-model/--worker-model/--judge-model)
 eval report    RESULTS... [--prices FILE] [--out DIR] [--allow-mixed]
 eval freeze    WORKSPACE --suite DIR --name NAME --case NODEID...
@@ -58,6 +58,13 @@ def add_parser(sub) -> None:
         "else created there. Default: a new temp dir.",
     )
     rc.add_argument("--out", required=True, help="Output dir for cell.json etc.")
+    rc.add_argument(
+        "--timeout-minutes",
+        type=float,
+        default=0,
+        help="Stop the cell after this long and record error_kind=timeout "
+        "(0: no limit). Set it below any CI job timeout.",
+    )
 
     rp = esub.add_parser("report", help="Aggregate cell.json files.")
     rp.add_argument("results", nargs="+", help="cell.json files or dirs to search.")
@@ -176,6 +183,7 @@ def _run_cell(args) -> int:
         workspace=Path(args.workspace).expanduser().resolve()
         if args.workspace
         else None,
+        timeout_minutes=args.timeout_minutes,
     )
     d = out.data
     best = d.get("best") or {}

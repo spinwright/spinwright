@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -75,11 +76,22 @@ def run_conversation(
     max_tokens_ceiling: int = 32768,
     cache_static_prefix: bool = True,
     on_progress: Callable[[str], None] | None = None,
+    deadline: float | None = None,
+    wrap_up_note: str = "",
+    wrap_up_turns: int = 0,
+    wrap_up_seconds: float = 0,
 ) -> ConversationResult:
     """Drive a tool-use conversation to completion.
 
     Loops until the model emits ``stop_reason == "end_turn"``, ``max_turns`` is
-    reached, or an unrecoverable stop reason fires. Tool calls in the model's
+    reached, ``deadline`` (a ``time.monotonic()`` value) has passed before a
+    request (``stop_reason = "deadline"``), or an unrecoverable stop reason
+    fires.
+
+    ``wrap_up_note``, if given, is appended once to the tool results when the
+    end is near: at most ``wrap_up_turns`` requests left, or at most
+    ``wrap_up_seconds`` before ``deadline``. It tells the model to finish
+    (e.g. submit its verdict) instead of reading more. Tool calls in the model's
     response are dispatched through their ``handler`` and the results are fed
     back as a user message.
 
@@ -121,8 +133,13 @@ def run_conversation(
     # a turn is retried with a doubled cap (up to ``max_tokens_ceiling``)
     # instead of ending the conversation.
     cap = max_tokens
+    wrapped_up = False
 
     for turn_no in range(1, max_turns + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            result.stop_reason = "deadline"
+            emit("time limit reached; ending the conversation")
+            break
         response = provider.create_message(
             model=model,
             system=system_payload,
@@ -184,6 +201,21 @@ def run_conversation(
             raise DispatchError(
                 "stop_reason=tool_use but no tool_use blocks in content"
             )
+
+        if wrap_up_note and not wrapped_up:
+            near_turns = wrap_up_turns > 0 and max_turns - turn_no <= wrap_up_turns
+            near_time = (
+                deadline is not None
+                and wrap_up_seconds > 0
+                and deadline - time.monotonic() <= wrap_up_seconds
+            )
+            if near_turns or near_time:
+                # Inside the last tool result (a string), so providers that
+                # map tool results to role:tool messages keep it.
+                last = tool_results[-1]
+                last["content"] = f"{last['content']}\n\n[orchestrator] {wrap_up_note}"
+                wrapped_up = True
+                emit("wrap-up note sent")
 
         user_content = tool_results
         messages.append({"role": "user", "content": user_content})

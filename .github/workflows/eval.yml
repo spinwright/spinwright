@@ -89,7 +89,9 @@ jobs:
   cell:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Above run-cell's --timeout-minutes, so a slow cell records a
+    # timeout result instead of being killed with nothing uploaded.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_parallel) }}
@@ -165,7 +167,8 @@ jobs:
           spinwright eval run-cell --suite "${{ inputs.suite }}" \
             --case "${{ matrix.case }}" --pairs "${{ inputs.pairs }}" \
             --pair "${{ matrix.pair }}" --repeat "${{ matrix.repeat }}" \
-            --workspace /tmp/sw-eval-ws --out "cell-out/${{ matrix.id }}"
+            --workspace /tmp/sw-eval-ws --timeout-minutes 75 \
+            --out "cell-out/${{ matrix.id }}"
 
       # Saved after run-cell (its prep is the last pip install), only when
       # this key missed; parallel cells race to save the same key, and the

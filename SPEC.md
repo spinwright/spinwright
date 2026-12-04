@@ -127,7 +127,7 @@ spinwright/
   2. **Optimization** (`optimization/optimize.py`) — given a focus function, the supervisor analyzes and calls `delegate_to_worker`; each call runs a separate worker conversation that edits and sanity-checks (§7.2).
   3. **Patch review** (`optimization/review.py`) — the supervisor judges a measured patch (§7.6).
 - Tool results are sent back to the model as JSON (`json.dumps(indent=2)`), unsummarized. Tool exceptions are returned to the model as `is_error` results rather than aborting.
-- Per-conversation turn cap is `budget.max_extraction_turns` (default 100), except delegated optimization-worker conversations, which are capped at `budget.max_worker_turns` (default 20) model rounds; `max_tokens` per response starts at 8192. A reply that hits the cap is dropped (never replayed) and the turn is retried with the cap doubled, up to 32,768 (`run_conversation(max_tokens_ceiling=…)`). Reasoning models count hidden thinking inside the cap: on 2026-12-04, `glm-5.4` spent a whole 8,192-token reply on reasoning with no visible output, and the supervisor conversation ended before delegating anything. Only a reply truncated at the ceiling ends the conversation.
+- Per-conversation turn cap is `budget.max_extraction_turns` (default 100), except delegated optimization-worker conversations, which are capped at `budget.max_worker_turns` (default 20) model rounds; `max_tokens` per response starts at 8192. A reply that hits the cap is dropped (never replayed) and the turn is retried with the cap doubled, up to 32,768 (`run_conversation(max_tokens_ceiling=…)`). Reasoning models count hidden thinking inside the cap: on 2026-12-04, `glm-5.4` spent a whole 8,192-token reply on reasoning with no visible output, and the supervisor conversation ended before delegating anything. Only a reply truncated at the ceiling ends the conversation. Patch reviews are capped at `budget.max_review_turns` (default 12) and `max_review_minutes` (10). `run_conversation` also takes a `deadline` (no request is sent after it; `stop_reason = "deadline"`) and a `wrap_up_note`, appended once to the last tool result when at most `wrap_up_turns` requests or `wrap_up_seconds` remain (§20.4, Time limits).
 - Budgets (tokens, wall clock, iterations) are checked by the loop **between** optimization iterations; an in-flight conversation is not interrupted.
 
 ### 4.2 Model Selection
@@ -478,6 +478,9 @@ max_candidate_measures = 2     # deprecated, ignored (candidates are measured af
 max_extraction_revisions = 1   # worker revisions after a "revise" harness review
 max_extraction_sizing_rounds = 2  # worker rounds to reach min_run_seconds
 max_lint_rounds = 1               # worker rounds fixing lint_command findings
+max_attempt_minutes = 0        # hard limit on one attempt's supervisor + worker conversations; 0 disables
+max_review_turns = 12          # patch review (gate review and eval judge) turn cap
+max_review_minutes = 10        # patch review time cap; 0 disables
 
 [models]
 supervisor = ""                # "" ⇒ model, else "anthropic/claude-opus-5-5"
@@ -1113,6 +1116,12 @@ Held back for a later round: `hy4`, `inkling-2-small`, `mistral-large-4` and `ki
    - `run/run_summary.json`.
    - `diff.patch`.
 
+**Time limits:**
+- **Attempt:** `budget.max_attempt_minutes` (the suite sets 30) is a hard limit on the supervisor and worker conversations, counted from the start of the attempt. Five minutes before it, the supervisor gets a wrap-up note: end the turn, or delegate one small fix or revert. Once it passes, no new request is sent; a worker cut off mid-delegation skips its candidate snapshot; the orchestrator then formats, lints, measures and gates the current tree as usual. The conversation's `stop_reason` is `deadline`.
+- **Review:** the gate review and the judge are capped at `max_review_turns` (12) and `max_review_minutes` (10). Two turns before the turn cap, or 3 minutes before the time cap, the reviewer is told to submit its verdict now. A review cut off without a verdict records `unknown`, which doesn't block the gate.
+- **Cell:** `run-cell --timeout-minutes` (eval.yml passes 75; the job limit is 90) stops the cell wherever it is via SIGALRM (a `BaseException`, so inner `except Exception` blocks don't swallow it) and writes `cell.json` with `error_kind = "timeout"` and the stage reached.
+- `budget.max_wall_clock_minutes` is unchanged: it is only checked between iterations.
+
 **Errors never raise.** Any exception (model construction, workspace, loop, provider) becomes `status="error"`, with the stage and an `error_kind` from `classify_error`: `context_length`, `rate_limit`, `auth`, `model_not_found`, `timeout`, `provider`, `baseline` or `other`. A failed judge review is recorded as verdict `error` and doesn't fail the cell.
 
 ### 20.5 Scoring
@@ -1136,7 +1145,7 @@ Held back for a later round: `hy4`, `inkling-2-small`, `mistral-large-4` and `ki
 **Jobs:**
 - **`plan`:** installs spinwright from the checked-out ref, runs preflight (results go in the job summary), then `eval matrix --preflight`.
 - **`cell`:**
-  - matrix, `fail-fast: false`, 60 min;
+  - matrix, `fail-fast: false`, 90 min (above run-cell's 75-min `--timeout-minutes`);
   - valgrind (a copy of `optimize.yml`'s cache steps), and a pip cache keyed on the suite;
   - `pip install .` plus ruff;
   - `eval run-cell --workspace /tmp/sw-eval-ws`;
@@ -1156,4 +1165,8 @@ Held back for a later round: `hy4`, `inkling-2-small`, `mistral-large-4` and `ki
     - The supervisor delegated twice. The first worker used all 20 rounds, including 13 `run_python` calls, despite the prompt's no-benchmarking rule.
     - The pair's own glm-5.4 reviewer was re-reading source in a loop when a network drop hung the request. The cell was killed after 35 min, so no result.
   - **The hang:** providers use the SDKs' default request timeout (600 s, with retries). A dropped connection can stall a cell for ~30 min; on GHA the cell's 60-min job timeout bounds it.
-- The GHA workflow has not run yet.
+- **First GHA run** ([run 47405885510](https://github.com/spinwright/spinwright/actions/runs/47405885510); `pivot_core_b`, 1 repeat, judge Sonnet 5.5):
+  - **`glm+minimax`: success.** Callgrind −88.5% (wall −86%); pair review and judge both `recommend`; regression passed. 44 min, ~$1.49. The patch adds a vectorized `func=None`, single-group-field path to `pivot_records_items_to_blocks`, with a fallback to the general path.
+  - **`glm`: killed by the 60-min job limit, nothing uploaded.** Setup and baselines took 6 min, the supervisor + 4 delegations 29 min, and the final measurement 2 min. The pair's glm-5.4 reviewer then ran 23+ min and 27 turns, each calling `read_source` twice, with context growing from 3k to 75k tokens, and never submitted.
+  - **The slow part was glm-5.4 as supervisor and reviewer, not the worker.** Its hidden-reasoning turns produced 5–16k output tokens at 1–4 min each. The minimax worker's first delegation (8.5 min) was slower than glm's (2.5 min).
+  - This led to the time limits above. The suite's config changed with them, so its hash changed (`6fa42154…` → `5626cbbf…`), and this run's cell won't merge into reports with later ones.

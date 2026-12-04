@@ -318,7 +318,10 @@ max_worker_turns = 20        # model rounds per delegated worker conversation
 max_candidate_measures = 2   # deprecated, ignored (candidates are measured after each delegation)
 max_extraction_revisions = 1 # worker revisions after the supervisor's harness review
 max_extraction_sizing_rounds = 2 # worker rounds to reach min_run_seconds
-max_wall_clock_minutes = 15
+max_wall_clock_minutes = 15  # checked between iterations
+max_attempt_minutes = 0      # hard limit on one attempt's supervisor + worker conversations (0: none)
+max_review_turns = 12        # patch review turn cap
+max_review_minutes = 10      # patch review time cap
 tokens_per_run = 2_000_000
 
 [models]

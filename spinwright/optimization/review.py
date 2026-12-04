@@ -16,6 +16,7 @@ is kept as the summary with ``verdict="unknown"``.
 
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -72,8 +73,13 @@ def review_patch(
     agent_summary: str,
     venv_python: Path,
     max_turns: int,
+    max_minutes: float = 0,
     on_progress: Callable[[str], None] | None = None,
 ) -> PatchReview:
+    """Review a measured patch. ``max_turns`` and ``max_minutes`` (0: no
+    time limit) bound the conversation; as either nears, the reviewer is told
+    to submit its verdict from what it has read. Cut off without a verdict,
+    the review records ``unknown``."""
     captured: dict = {}
 
     def _submit(args: dict) -> str:
@@ -139,6 +145,10 @@ def review_patch(
             tools=tools,
             max_turns=max_turns,
             on_progress=on_progress,
+            deadline=time.monotonic() + max_minutes * 60 if max_minutes > 0 else None,
+            wrap_up_note=_REVIEW_WRAP_UP,
+            wrap_up_turns=2,
+            wrap_up_seconds=min(180.0, max_minutes * 60 / 3),
         )
     except Exception as e:  # noqa: BLE001 — advisory; never fail the attempt
         return PatchReview(verdict="error", error=f"{type(e).__name__}: {e}")
@@ -169,13 +179,20 @@ Judge whether the enhancement is worth it, weighing:
 - Memory: use the measured peak memory per call (baseline vs candidate) and
   what the code does (caches, copies, preallocation).
 
-You may use `read_source` to read surrounding code. Then call
-`submit_review` exactly once:
+The diff and measurements are in the message. You may use `read_source`
+for surrounding code, but only what the judgment needs (a few functions):
+everything you read is re-sent each turn, and the review has a small turn
+and time budget. Then call `submit_review` exactly once:
 - `recommend`: clearly worth merging.
 - `neutral`: a reasonable trade-off either way, or too small to matter.
 - `not_recommended`: the costs outweigh the gain, or it's risky.
 Be concrete and brief. End your turn after submitting.
 """
+
+_REVIEW_WRAP_UP = (
+    "The review is almost out of turns or time. Call `submit_review` now with "
+    "your verdict based on what you have read; don't read more source."
+)
 
 _ROLE_ADVISORY = (
     "Your review is advisory: it does not change whether the patch is accepted."

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,6 +130,10 @@ def optimize_once(
     the LLM's view of "what counts as improvement" matches the orchestrator's.
     """
     emit = on_progress or (lambda _msg: None)
+    # budget.max_attempt_minutes: a hard limit on the supervisor and worker
+    # conversations, counted from here; the gate below still runs.
+    attempt_minutes = config.budget.max_attempt_minutes
+    deadline = time.monotonic() + attempt_minutes * 60 if attempt_minutes > 0 else None
     venv_python = venv_mod.python_executable(ws)
     threshold = config.measurement.improvement_threshold
     repeats = config.measurement.walltime_repeats
@@ -431,6 +436,7 @@ def optimize_once(
             tools=worker_tools,
             max_turns=max_worker_turns,
             on_progress=lambda msg: emit(f"  worker: {msg}"),
+            deadline=deadline,
         )
         worker_conversations.append(conv)
         current_diff = new_files.diff()
@@ -447,6 +453,14 @@ def optimize_once(
                 "The worker hit its round limit before finishing; the diff may "
                 "be incomplete or unchecked. Narrow the task if you delegate again."
             )
+        if deadline is not None and time.monotonic() >= deadline:
+            # The supervisor's next request ends the conversation anyway;
+            # skip the snapshot (a minute or more of measuring).
+            result["time_up"] = (
+                "The attempt's time limit has passed: the orchestrator now "
+                "measures and gates the current tree."
+            )
+            return result
         if current_diff.strip() and current_diff != last_snapshot_diff:
             result["candidate"] = _candidate_snapshot()
             # The formatter may have changed the tree; compare against that.
@@ -516,6 +530,9 @@ def optimize_once(
         tools=supervisor_tools,
         max_turns=max_turns,
         on_progress=lambda msg: emit(f"supervisor: {msg}"),
+        deadline=deadline,
+        wrap_up_note=_SUPERVISOR_WRAP_UP,
+        wrap_up_seconds=300,
     )
     emit(
         f"supervisor finished: {conversation.stop_reason} "
@@ -586,7 +603,8 @@ def optimize_once(
             else None,
             agent_summary=conversation.final_text,
             venv_python=venv_python,
-            max_turns=max_turns,
+            max_turns=config.budget.max_review_turns,
+            max_minutes=config.budget.max_review_minutes,
             on_progress=lambda msg: emit(f"reviewer: {msg}"),
         )
         emit(f"review verdict: {rv.verdict}")
@@ -954,6 +972,14 @@ class _NewFileTracker:
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
+
+
+_SUPERVISOR_WRAP_UP = (
+    "This attempt has about 5 minutes left. Don't start new work: end your "
+    "turn now with your final summary (the orchestrator measures and gates "
+    "the current tree), or delegate one small fix or a revert if the tree is "
+    "broken."
+)
 
 
 _SYSTEM_PROMPT_TEMPLATE = """\

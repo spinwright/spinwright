@@ -8,7 +8,9 @@ extras = []
 # Fixed for comparability across pairs (matches the static-frame Action's
 # settings: single-shot, nox format, ruff lint).
 [config]
-budget = { max_patches_proposed = 1, tokens_per_run = 2_000_000, max_wall_clock_minutes = 20 }
+# max_attempt_minutes: hard limit on the supervisor + worker conversations
+# (the gate, review and judge run after it; see eval.yml's cell timeout).
+budget = { max_patches_proposed = 1, tokens_per_run = 2_000_000, max_wall_clock_minutes = 20, max_attempt_minutes = 30, max_review_turns = 12, max_review_minutes = 10 }
 pr = { format_command = "nox -s format", lint_command = "ruff check --output-format concise" }
 
 [[case]]

@@ -72,6 +72,16 @@ class BudgetConfig:
     max_patches_proposed: int = 1  # was 10
     max_wall_clock_minutes: int = 15
     max_extraction_turns: int = 100  # turn cap per conversation (any role)
+    # Hard time limit for one attempt's supervisor + worker conversations,
+    # from the start of the attempt. When it passes, the conversation ends
+    # and the orchestrator measures and gates the current tree (a wrap-up
+    # note goes to the supervisor 5 minutes before). 0 disables.
+    max_attempt_minutes: int = 0
+    # Patch reviews (the pair's gate review, and the eval judge): a turn and
+    # time cap, with a note to submit the verdict as either nears. A review
+    # cut off without a verdict records "unknown" and doesn't block the gate.
+    max_review_turns: int = 12
+    max_review_minutes: int = 10
     max_worker_delegations: int = 4  # delegate_to_worker calls per attempt
     max_worker_turns: int = 20  # model rounds per delegated worker conversation
     # Deprecated and ignored: candidates are now measured automatically after

@@ -18,8 +18,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import Counter
@@ -259,6 +261,7 @@ def judge_iteration(
     venv_python: Path,
     threshold: float,
     max_turns: int,
+    max_minutes: float = 0,
     emit: Callable[[str], None],
 ) -> tuple[dict, ConversationResult | None]:
     """Re-review a measured patch with the judge (advisory framing, so the
@@ -279,6 +282,7 @@ def judge_iteration(
             agent_summary=it.conversation.final_text if it.conversation else "",
             venv_python=venv_python,
             max_turns=max_turns,
+            max_minutes=max_minutes,
             on_progress=lambda m: emit(f"judge: {m}"),
         )
     except Exception as e:  # judge failures never fail the cell
@@ -318,9 +322,15 @@ def run_cell(
     workspace: Path | None = None,
     provider_factory: Callable[[str], tuple[Provider, str]] | None = None,
     emit: Callable[[str], None] | None = None,
+    timeout_minutes: float = 0,
 ) -> CellOutcome:
     """Run ``cell`` and write ``<out_dir>/cell.json``. Never raises for
-    model/run failures; those are recorded as ``status = "error"``."""
+    model/run failures; those are recorded as ``status = "error"``.
+
+    ``timeout_minutes`` (0: none) stops the cell wherever it is and records
+    ``error_kind = "timeout"``, so a slow pair leaves a result instead of
+    being killed by the CI job limit. It uses SIGALRM, so it only applies in
+    the main thread on POSIX."""
     out_dir.mkdir(parents=True, exist_ok=True)
     say = emit or (lambda m: print(f"[{cell.id}] {m}", file=sys.stderr, flush=True))
     factory = provider_factory or factory_mod.make_provider
@@ -342,6 +352,7 @@ def run_cell(
     started = time.monotonic()
     loop_result = None
     reg = None
+    restore_alarm = _arm_timeout(timeout_minutes)
     try:
         cfg = suite.spinwright_config()
         data["stage"] = "models"
@@ -395,7 +406,8 @@ def run_cell(
                     judge,
                     venv_python=venv_python,
                     threshold=cfg.measurement.improvement_threshold,
-                    max_turns=cfg.budget.max_extraction_turns,
+                    max_turns=cfg.budget.max_review_turns,
+                    max_minutes=cfg.budget.max_review_minutes,
                     emit=say,
                 )
                 judge_convs.append(jconv)
@@ -456,11 +468,21 @@ def run_cell(
                 if loop_result.stop_reason == "baseline_verify_failed"
                 else classify_error(msg or "")
             )
+    except CellTimeout:
+        data["status"] = "error"
+        data["error"] = (
+            f"cell exceeded its {timeout_minutes:g}-minute limit at stage "
+            f"{data['stage']}"
+        )
+        data["error_kind"] = "timeout"
+        say(data["error"])
     except Exception as e:
         msg = f"{type(e).__name__}: {e}"
         data["error"] = (msg + "\n" + traceback.format_exc(limit=6))[-4000:]
         data["error_kind"] = classify_error(msg)
         say(f"cell failed at stage {data['stage']}: {msg[:300]}")
+    finally:
+        restore_alarm()
     data["elapsed_seconds"] = round(time.monotonic() - started, 1)
 
     if loop_result is not None:
@@ -481,6 +503,35 @@ def run_cell(
     path = out_dir / CELL_FILE
     path.write_text(json.dumps(data, indent=2, default=str))
     return CellOutcome(path=path, data=data)
+
+
+class CellTimeout(BaseException):
+    """Raised by the SIGALRM handler. A BaseException, so the ``except
+    Exception`` blocks inside the loop (e.g. the advisory review) don't
+    swallow it."""
+
+
+def _arm_timeout(minutes: float) -> Callable[[], None]:
+    """Arm a SIGALRM that raises ``CellTimeout``; returns the disarm
+    function. A no-op off the main thread or without SIGALRM."""
+    if (
+        minutes <= 0
+        or not hasattr(signal, "SIGALRM")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        return lambda: None
+
+    def _handler(signum, frame):
+        raise CellTimeout()
+
+    previous = signal.signal(signal.SIGALRM, _handler)
+    signal.setitimer(signal.ITIMER_REAL, minutes * 60)
+
+    def _disarm() -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+    return _disarm
 
 
 def _final_gain(loop_result) -> float | None:
