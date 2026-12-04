@@ -119,7 +119,8 @@ def _report(result: opt_mod.OptimizationResult) -> None:
             print(f"  candidate snapshot #{i}: error")
         else:
             print(
-                f"  candidate snapshot #{i}: {m['improvement']} wall time "
+                f"  candidate snapshot #{i}: {m['improvement']} "
+                f"{m.get('metric', 'median walltime')} "
                 f"(verify {'passed' if m['verify_passed'] else 'FAILED'})"
             )
     if result.review is not None:

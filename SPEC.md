@@ -333,7 +333,8 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
    - **Focus battery text** (`format_focus`), in the supervisor's first message: the descent chain (and any stop before an explored function), the deep call tree below the final focus (≤ 20 functions / 2,500 chars), hottest lines, source, and the sampling profile. ≤ 10,000 chars, sampling dropped first; omitted on failure.
    - **Addressing:** by cProfile `file:line:func` location, carrying the exact `module.Class.method` qualname.
    - **Candidate snapshots.** After each `delegate_to_worker` whose diff is non-empty and differs from the last snapshotted diff, the orchestrator adds a `candidate` to the delegation result:
-     - its wall-time measurement (`walltime.measure`, the gate's repeats): medians, % vs the threshold, `verify`, peak memory, plus `vs_unchanged_code` and the step floor when stacked (§6.3);
+     - its measurement: wall time (`walltime.measure`, the gate's repeats), `verify`, peak memory, plus `vs_unchanged_code` and the step floor when stacked (§6.3);
+     - when Callgrind is the gate's metric, a quick Callgrind count too (`measure_callgrind` with `measurement.snapshot_callgrind_min_instructions`, default 2×10⁸, instead of 1×10⁹; 0 disables). `improvement` (and `vs_unchanged_code`) are then in Callgrind instructions, named under `metric`, with `wall_time_improvement` beside it. If the count fails, `improvement` is wall time with a note not to stop on a candidate that only just clears the threshold;
      - when verify passes, the battery on the new code: rooted at the current focus by qualname (line numbers may have shifted) or at `run()` if it's gone; no descent;
      - **hot-function changes** against the first battery's table (`format_changes`): the top 8 movers by ms per `run()` call, new functions, and functions gone from the top 40;
      - capped at 7,000 chars.
@@ -463,6 +464,7 @@ block_not_recommended = true   # a not_recommended patch review rejects (§7.6)
 walltime_repeats = 3
 callgrind_path = "valgrind"
 autoscale_min_instructions = 1_000_000_000
+snapshot_callgrind_min_instructions = 200_000_000  # candidate snapshots; 0 = wall time only
 
 [budget]
 tokens_per_run = 2_000_000     # optimization tokens only; <= 0 disables
@@ -622,6 +624,8 @@ The example stub exposes `test`, `test_path`, `requirements`, `extras`, `supervi
    - **Saved right after install**, not in the job's post step, which only runs when the whole job succeeds.
    - **Speed-up:** the man-db trigger is disabled.
 4. `pip install <spinwright_install_spec>`.
+   - **pip cache:** `~/.cache/pip` is restored before this step and saved right after `prep` (step 6), so it serves both installs. It holds only downloads and built wheels, not the venv, so a stale cache can be slower but never wrong.
+   - **Cache key:** OS, architecture, the exact Python version, a hash of the target's `requirements*.txt` / `pyproject.toml` / `setup.py` / `setup.cfg`, and the install spec. `restore-keys` fall back to the newest cache for the same Python.
 5. Write `/tmp/spinwright.toml`: `[pr] mode="local"`, `base_branch=<repo default branch>`, `branch_prefix="spinwright/"`; `[corpus] dir="spinwright"`; `[test_selection] slow_threshold_seconds=0.05`.
 6. `spinwright prep $GITHUB_WORKSPACE --workspace /tmp/sw-ws` (+ requirements/extras).
 7. Choose nodeid: `test` input, else `spinwright candidates … --nodeids | head -1`; fail if none.
@@ -908,6 +912,13 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
 - **Second CI failure (Quality job):** ruff `S311` on the harness's `random.Random(0)`. This can't be auto-fixed. The extraction prompt now prefers `numpy.random.default_rng(seed)` and asks for a lint-clean harness.
 - **Follow-up done:** `lint_command` (check-only; findings go to the worker), §10.5. static-frame's stub uses `nox -s format` plus `ruff check --output-format concise`. A live `run_lint` with static-frame's ruff config reports #1214's `S311` as a one-line finding.
 
+
+**Static-frame PR #1215 (2026-12-04), first run with the battery.**
+- **The run:** `test_pivot_core_b`, Opus + Haiku. 2 delegations, 6 supervisor tool calls, **81k supervisor input tokens** (vs 487k for the same test in #1213). The valgrind cache cut that install from 4m22s to 9s.
+- **Result:** rejected, Callgrind −14.2% (wall −19.5%); published as a review PR under `always_publish`. The review (`neutral`) flagged a real risk: the label→iloc dict collapses labels that compare equal (1, 1.0, True). Quality failed on a typing issue (mypy/pyright isn't in `lint_command`), which the user accepted.
+- **Why it stopped short:** the snapshots measured only wall time. The second showed −20.8%, the supervisor took that as clearing the gate and ended with 2 delegations left; Callgrind then came in at −14.2%. The old note said the two "usually move together".
+- **Fix:** snapshots now include a quick Callgrind count when Callgrind gates, and `improvement` is in that metric; the prompt says the final gate re-measures, so a candidate within a couple of points of the threshold should be pushed further if delegations remain.
+- **Also added:** a pip cache in `optimize.yml` (§12.3).
 
 **Analysis battery (2026-12-03, user decisions).**
 - **The battery:** a fixed set of analytics now runs automatically whenever the focus is assigned (attempt start after descent, `refocus`) and whenever new code is tested (a `candidate` snapshot after each delegation that changes the tree). It is a call tree, hot lines and a sampling profile, plus timing and memory on candidates. See §7.2.

@@ -786,3 +786,75 @@ def test_delegations_return_candidate_snapshots(tmp_path: Path):
     tools = {t["name"] for t in client.messages.calls[0]["tools"]}
     assert "measure_candidate" not in tools
     assert not client.messages.responses
+
+
+@pytest.mark.slow
+def test_candidate_snapshot_reports_callgrind_when_it_gates(
+    tmp_path: Path, monkeypatch
+):
+    """When Callgrind is the gate's metric, a snapshot's `improvement` is a
+    quick Callgrind count (wall time alone can disagree with the gate), with
+    wall time reported beside it."""
+    from spinwright.measurement import callgrind as callgrind_mod
+    from spinwright.measurement.types import CallgrindResult
+
+    def cg(n: int) -> CallgrindResult:
+        return CallgrindResult(n, 1, n, 0, "")
+
+    real_dual = optimize._dual_measure
+
+    def fake_dual(*args, **kwargs):
+        kwargs["callgrind_enabled"] = False
+        wt, vr, _, _ = real_dual(*args, **kwargs)
+        return wt, vr, cg(1000), None
+
+    snapshot_calls = []
+
+    def fake_callgrind(*args, autoscale_min_instructions, **kwargs):
+        snapshot_calls.append(autoscale_min_instructions)
+        return cg(850), optimize.VerifyResult(passed=True, error=None)
+
+    monkeypatch.setattr(optimize, "_dual_measure", fake_dual)
+    monkeypatch.setattr(callgrind_mod, "measure_callgrind", fake_callgrind)
+
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = cfg_mod.from_dict(
+        {
+            "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
+            "budget": {"max_extraction_turns": 8, "max_worker_delegations": 2},
+        }
+    )
+    target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
+    client = FakeClient()
+    client.messages.queue(
+        tool_turn("delegate_to_worker", {"task": "remove the sleep"}, tool_id="d1"),
+        tool_turn(
+            "edit_file",
+            {
+                "path": target_file,
+                "old_string": _FAST_TARGET_REPLACEMENT[0],
+                "new_string": _FAST_TARGET_REPLACEMENT[1],
+            },
+            tool_id="e1",
+        ),
+        text_turn("removed it"),
+        text_turn("stopping"),
+        *review_turns("neutral"),
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    reply = json.loads(
+        client.messages.calls[3]["messages"][-1]["content"][0]["content"]
+    )
+    cand = reply["candidate"]
+    assert cand["metric"] == "Callgrind instructions"
+    assert cand["improvement"] == "+15.0%"
+    assert float(cand["wall_time_improvement"].rstrip("%")) > 20
+    assert cand["callgrind_instructions"] == {"baseline": 1000, "candidate": 850}
+    assert "note" not in cand
+    assert snapshot_calls == [200_000_000]
+    assert not result.accepted  # the gate's Callgrind count also misses 20%

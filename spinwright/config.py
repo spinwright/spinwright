@@ -58,6 +58,12 @@ class MeasurementConfig:
     walltime_repeats: int = 3
     callgrind_path: str = "valgrind"
     autoscale_min_instructions: int = 1_000_000_000
+    # Candidate snapshots (after each code-changing delegation) also count
+    # Callgrind instructions when that is the gate's metric, with this smaller
+    # autoscale target so it stays quick; instruction counts are
+    # deterministic, so few iterations suffice. Wall time alone can disagree
+    # with the gate by several points. 0 disables (wall time only).
+    snapshot_callgrind_min_instructions: int = 200_000_000
 
 
 @dataclass(frozen=True)

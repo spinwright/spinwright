@@ -172,6 +172,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python_version }}
@@ -219,6 +220,22 @@ jobs:
           path: ~/valgrind-debs
           key: ${{ steps.valgrind-key.outputs.key }}
 
+      # pip's download/wheel cache (~/.cache/pip) serves both installing
+      # spinwright and `spinwright prep` (the target, its requirements, and
+      # the analysis packages into the workspace venv). Only downloads and
+      # built wheels are cached, not the venv itself, so a stale cache can
+      # make a run slower but never wrong. The key tracks the Python version,
+      # the spinwright spec and the target's dependency files; restore-keys
+      # fall back to the newest cache for this Python when those change.
+      - name: Restore pip cache
+        id: pip-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}-${{ inputs.spinwright_install_spec }}-v1
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup-python.outputs.python-version }}-
+
       - name: Install spinwright
         run: |
           python -m pip install --upgrade pip
@@ -261,6 +278,15 @@ jobs:
           fi
           spinwright prep "$GITHUB_WORKSPACE" "${PREP_ARGS[@]}"
           echo "ws=/tmp/sw-ws" >> "$GITHUB_OUTPUT"
+
+      # Saved right after the last pip install (not in the post step, which
+      # only runs when the whole job succeeds), so a failed run still warms it.
+      - name: Save pip cache
+        if: steps.pip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ steps.pip-cache.outputs.cache-primary-key }}
 
       - name: Choose target nodeid
         id: choose

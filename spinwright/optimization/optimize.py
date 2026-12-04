@@ -277,6 +277,29 @@ def optimize_once(
             return None
         return lr
 
+    def _snapshot_callgrind() -> CallgrindResult | None:
+        """A quick Callgrind count of the current tree (small autoscale
+        target), when Callgrind is the gate's metric; None if off or failed."""
+        min_inst = config.measurement.snapshot_callgrind_min_instructions
+        if primary_metric != "callgrind_instructions" or min_inst <= 0:
+            return None
+        emit("  candidate Callgrind count…")
+        try:
+            cg, cg_vr = callgrind_mod.measure_callgrind(
+                venv_python,
+                extraction_path,
+                valgrind_path=config.measurement.callgrind_path,
+                autoscale_min_instructions=min_inst,
+                cwd=ws.repo_dir,
+                timeout_seconds=600.0,
+            )
+        except Exception as e:  # unavailable, timeout, driver crash
+            emit(f"  candidate Callgrind skipped: {str(e).splitlines()[0]}")
+            return None
+        if not cg_vr.passed or cg.instructions <= 0:
+            return None
+        return cg
+
     def _candidate_snapshot() -> dict:
         """Measure the current tree (the gate's wall-time measurement) and run
         the battery on it; the result goes back with the delegation."""
@@ -297,31 +320,49 @@ def optimize_once(
             candidate_measures.append(result)
             return result
         rel = _relative_walltime_improvement(baseline_wt, wt)
+        cg = _snapshot_callgrind() if vr.passed else None
+        cg_rel = _relative_callgrind_improvement(baseline_cg, cg)
+        # "improvement" is in the gate's metric when it could be measured.
+        gate_rel = cg_rel if cg_rel is not None else rel
         result = {
+            "metric": _metric_label(
+                "callgrind_instructions" if cg_rel is not None else "walltime_median"
+            ),
+            "improvement": f"{gate_rel:+.1%}" if gate_rel is not None else None,
+            "threshold": f"{threshold:.0%}",
             "baseline_median_us": round(baseline_wt.median_seconds * 1e6, 2),
             "candidate_median_us": round(wt.median_seconds * 1e6, 2),
-            "improvement": f"{rel:+.1%}" if rel is not None else None,
-            "threshold": f"{threshold:.0%}",
             "verify_passed": vr.passed,
             "peak_memory_bytes": {
                 "baseline": baseline_wt.peak_memory_bytes,
                 "candidate": wt.peak_memory_bytes,
             },
         }
+        if cg_rel is not None:
+            result["wall_time_improvement"] = f"{rel:+.1%}" if rel is not None else None
+            result["callgrind_instructions"] = {
+                "baseline": baseline_cg.instructions,
+                "candidate": cg.instructions,
+            }
         if stacked:
-            total = _relative_walltime_improvement(reference.walltime, wt)
+            total = (
+                _total(wt, cg)
+                if cg_rel is not None
+                else _relative_walltime_improvement(reference.walltime, wt)
+            )
             result["vs_unchanged_code"] = {
-                "median_us": round(reference.walltime.median_seconds * 1e6, 2),
                 "improvement": f"{total:+.1%}" if total is not None else None,
                 "threshold": f"{threshold:.0%}",
             }
             result["min_step"] = f"{min_step:.0%} (the 'improvement' above)"
         if not vr.passed:
             result["verify_error"] = (vr.error or "")[-800:]
-        if primary_metric == "callgrind_instructions":
+        if primary_metric == "callgrind_instructions" and cg_rel is None:
             result["note"] = (
                 "The gate uses Callgrind instructions, which this wall-time "
-                "measurement doesn't include; they usually move together."
+                "measurement doesn't include. They can differ by several "
+                "points, so don't stop on a candidate that only just clears "
+                "the threshold in wall time."
             )
         lr = _lint_candidate()
         if lr is not None and not lr.ok:
@@ -959,11 +1000,15 @@ for it.
   or cached fix belongs, or to a different hot function, and returns the
   same battery for it.
 - Every delegation that changes code returns a `candidate` snapshot: the
-  orchestrator's own wall-time measurement of the current tree against this
-  attempt's baseline (improvement vs the {threshold:.0%} threshold, verify(),
-  peak memory), the hot functions whose time moved most, and the call tree,
-  hottest lines and sampling profile on the new code. Decide from it; never
-  use the profilers to estimate a patch's gain. If the repo's formatter is
+  orchestrator's own measurement of the current tree against this attempt's
+  baseline (`improvement` in the gate's metric, named under `metric`: a quick
+  Callgrind count when the gate uses Callgrind, otherwise median wall time;
+  vs the {threshold:.0%} threshold; plus verify() and peak memory), the hot
+  functions whose time moved most, and the call tree, hottest lines and
+  sampling profile on the new code. Decide from it; never use the profilers
+  to estimate a patch's gain. The final gate re-measures, so a candidate
+  within a couple of points of the threshold may still miss it: if
+  delegations remain, push it further. If the repo's formatter is
   configured, the candidate is formatted first (noted under `formatted`);
   lint autofixes can change behavior, so a failed verify() right after
   formatting may need a small fix delegation.
