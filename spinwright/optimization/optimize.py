@@ -15,7 +15,8 @@ from spinwright.measurement.runner import DriverError
 from spinwright.measurement.types import CallgrindResult, VerifyResult, WalltimeResult
 from spinwright.optimization import review as review_mod
 from spinwright.optimization.reference import Reference
-from spinwright.profiling import brief as brief_mod
+from spinwright.profiling import battery as battery_mod
+from spinwright.repo import format as format_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
 from spinwright.repo.workspace import Workspace
@@ -66,7 +67,8 @@ class OptimizationResult:
     reverted_paths: list[str] = field(default_factory=list)
     # One conversation per delegate_to_worker call, in order.
     worker_conversations: list[ConversationResult] = field(default_factory=list)
-    # Advisory supervisor review; set whenever a candidate was measured and
+    # Supervisor review (a gate for patches that passed the measurement gate,
+    # else advisory); set whenever a candidate was measured and
     # verify() passed (accepted or below threshold).
     review: review_mod.PatchReview | None = None
     # Final focus of the attempt (after automatic descent and any supervisor
@@ -74,7 +76,8 @@ class OptimizationResult:
     # "_prepare_items (88% of its caller's time)"].
     focus: FocusHint | None = None
     focus_chain: list[str] = field(default_factory=list)
-    # Results of the supervisor's measure_candidate calls (in order).
+    # Wall-time measurements of the candidate snapshots taken after code-
+    # changing delegations (in order; formerly measure_candidate calls).
     candidate_measures: list[dict] = field(default_factory=list)
     # Primary-metric improvement vs the unchanged code (the gate's reference)
     # when earlier accepted patches are stacked below this one; None when
@@ -82,6 +85,9 @@ class OptimizationResult:
     # ``relative_improvement``).
     total_improvement: float | None = None
     reference_label: str | None = None
+    # Findings of [pr] lint_command still present in the final candidate
+    # (after the worker's lint-fix rounds); None when clean or not configured.
+    lint_output: str | None = None
 
 
 def optimize_once(
@@ -112,9 +118,12 @@ def optimize_once(
          and delegates implementation to the worker via ``delegate_to_worker``
          (each call is a worker conversation that edits and sanity-checks).
       3. Measure candidate wallclock + verify.
-      4. If verify passes, the supervisor reviews the patch (advisory).
-      5. If verify passes AND the primary metric improved >= threshold: commit
-         the edits on the working branch. Otherwise revert and report.
+      4. If verify passes, the supervisor reviews the patch. For a patch that
+         passed the measurement gate the review is part of the gate
+         (``measurement.block_not_recommended``); otherwise it's advisory.
+      5. If verify passes, the primary metric cleared the gate (threshold,
+         and the step when stacked) AND the review isn't ``not_recommended``:
+         commit the edits on the working branch. Otherwise revert and report.
 
     The baseline measurement is always taken before the LLM is invoked so
     the LLM's view of "what counts as improvement" matches the orchestrator's.
@@ -189,14 +198,175 @@ def optimize_once(
     # Labels of the focus path: the orchestrator's pick, any automatic
     # descent, and any supervisor refocus (the last entry is the final focus).
     focus_chain: list[str] = []
-    # Source of the current focus (from the focus analysis), passed to each
+    # Source of the current focus (from the focus battery), passed to each
     # worker delegation so the worker doesn't have to read it again.
     focus_source: tuple[str, str] | None = None  # (location, source)
     max_delegations = config.budget.max_worker_delegations
     max_worker_turns = config.budget.max_worker_turns
 
+    # The analysis battery (profiling.battery) runs whenever the focus is
+    # assigned and whenever new code is tested, so the supervisor always gets
+    # the same picture without spending tool rounds on it. The first one
+    # (descent from the picked focus, or run() itself when there is none)
+    # is also the baseline for the hot-function comparisons.
+    emit("analysis battery: focus (descent, call tree, line + sampling profiles)…")
+    baseline_snapshot = battery_mod.snapshot(
+        venv_python,
+        extraction_path,
+        battery_mod.location(focus_hint) if focus_hint is not None else "",
+        cwd=ws.repo_dir,
+        descend=focus_hint is not None,
+        avoid=set(explored),
+    )
+    focus_brief = None
+    if baseline_snapshot.error:
+        emit("focus analysis unavailable; continuing without the brief")
+    elif focus_hint is not None and baseline_snapshot.focus is not None:
+        focus_brief = battery_mod.format_focus(baseline_snapshot)
+        focus_chain.extend(baseline_snapshot.chain)
+        if len(baseline_snapshot.chain) > 1:
+            emit("focus descended: " + " → ".join(baseline_snapshot.chain))
+        focus_hint = baseline_snapshot.focus
+        if baseline_snapshot.source:
+            focus_source = (baseline_snapshot.source_location, baseline_snapshot.source)
+
+    candidate_measures: list[dict] = []
+    last_snapshot_diff: str | None = None
+    format_command = config.pr.format_command.strip()
+    repo_root = ws.repo_dir.resolve()
+
+    def _format_candidate() -> list[str]:
+        """Format the uncommitted candidate with the repo's tooling
+        ([pr] format_command) so what gets measured, verified and reviewed is
+        the code that will be committed. (Formatting only after acceptance
+        once shipped a lint autofix, `if len(a):` → `if a:`, that raised on
+        a NumPy array.) Returns the formatted paths."""
+        current = new_files.diff()
+        if not format_command or not current.strip():
+            return []
+        fmt = format_mod.format_working_tree(
+            ws,
+            format_command,
+            [str(p.relative_to(repo_root)) for p in _diff_paths(ws.repo_dir, current)],
+        )
+        if fmt.error:
+            emit(f"formatting skipped: {fmt.error.splitlines()[0]}")
+        elif fmt.formatted_paths:
+            emit(f"formatted {', '.join(fmt.formatted_paths)}")
+        return fmt.formatted_paths
+
+    lint_command = config.pr.lint_command.strip()
+
+    def _changed_paths() -> list[str]:
+        return [
+            str(p.relative_to(repo_root))
+            for p in _diff_paths(ws.repo_dir, new_files.diff())
+        ]
+
+    def _lint_candidate() -> format_mod.LintResult | None:
+        """Run [pr] lint_command on the candidate's changed files (check
+        only). None when not configured, nothing changed, or it can't run."""
+        if not lint_command:
+            return None
+        paths = _changed_paths()
+        if not paths:
+            return None
+        lr = format_mod.run_lint(ws, lint_command, paths)
+        if lr.error:
+            emit(f"lint skipped: {lr.error.splitlines()[0]}")
+            return None
+        return lr
+
+    def _candidate_snapshot() -> dict:
+        """Measure the current tree (the gate's wall-time measurement) and run
+        the battery on it; the result goes back with the delegation."""
+        emit(
+            f"analysis battery: candidate #{len(candidate_measures) + 1} "
+            "(measure, call tree, line + sampling profiles)…"
+        )
+        formatted = _format_candidate()
+        try:
+            wt, vr = walltime.measure(
+                venv_python, extraction_path, repeats=repeats, cwd=ws.repo_dir
+            )
+        except DriverError as e:
+            result = {
+                "error": "the harness crashed with the current changes: "
+                + (e.stderr or e.stdout or "")[-800:]
+            }
+            candidate_measures.append(result)
+            return result
+        rel = _relative_walltime_improvement(baseline_wt, wt)
+        result = {
+            "baseline_median_us": round(baseline_wt.median_seconds * 1e6, 2),
+            "candidate_median_us": round(wt.median_seconds * 1e6, 2),
+            "improvement": f"{rel:+.1%}" if rel is not None else None,
+            "threshold": f"{threshold:.0%}",
+            "verify_passed": vr.passed,
+            "peak_memory_bytes": {
+                "baseline": baseline_wt.peak_memory_bytes,
+                "candidate": wt.peak_memory_bytes,
+            },
+        }
+        if stacked:
+            total = _relative_walltime_improvement(reference.walltime, wt)
+            result["vs_unchanged_code"] = {
+                "median_us": round(reference.walltime.median_seconds * 1e6, 2),
+                "improvement": f"{total:+.1%}" if total is not None else None,
+                "threshold": f"{threshold:.0%}",
+            }
+            result["min_step"] = f"{min_step:.0%} (the 'improvement' above)"
+        if not vr.passed:
+            result["verify_error"] = (vr.error or "")[-800:]
+        if primary_metric == "callgrind_instructions":
+            result["note"] = (
+                "The gate uses Callgrind instructions, which this wall-time "
+                "measurement doesn't include; they usually move together."
+            )
+        lr = _lint_candidate()
+        if lr is not None and not lr.ok:
+            result["lint"] = (
+                f"`{lint_command}` reports (fix with a delegation; any left "
+                "at the end go to the worker automatically):\n" + lr.output
+            )
+        if formatted:
+            result["formatted"] = (
+                f"{', '.join(formatted)} reformatted with `{format_command}` "
+                "before measuring (see `git_diff`); fix any behavior change "
+                "it caused."
+            )
+        candidate_measures.append(dict(result))
+        if vr.passed:
+            target = ""
+            if focus_hint is not None:
+                # By name when known: edits can shift the focus's line number.
+                target = focus_hint.qualname or battery_mod.location(focus_hint)
+            snap = battery_mod.snapshot(
+                venv_python, extraction_path, target, cwd=ws.repo_dir, descend=False
+            )
+            if snap.error and target:  # e.g. the focus function was removed
+                snap = battery_mod.snapshot(
+                    venv_python, extraction_path, "", cwd=ws.repo_dir, descend=False
+                )
+            if not snap.error:
+                changes = battery_mod.format_changes(
+                    baseline_snapshot.stats, snap.stats
+                )
+                sections = [changes] if changes else []
+                sections += battery_mod.profile_sections(
+                    snap,
+                    label=snap.focus.funcname if snap.focus else "run",
+                    source=False,
+                )
+                result["profile"] = _truncate(
+                    "\n\n".join(sections), _MAX_CANDIDATE_PROFILE_CHARS
+                )
+        return result
+
     def _delegate(args: dict) -> dict:
-        """``delegate_to_worker`` handler: run one worker conversation."""
+        """``delegate_to_worker`` handler: run one worker conversation, then
+        (if it changed the tree) a candidate snapshot."""
+        nonlocal last_snapshot_diff
         n = len(worker_conversations)
         if n >= max_delegations:
             return {
@@ -222,12 +392,13 @@ def optimize_once(
             on_progress=lambda msg: emit(f"  worker: {msg}"),
         )
         worker_conversations.append(conv)
+        current_diff = new_files.diff()
         result = {
             "worker_summary": conv.final_text,
             "stop_reason": conv.stop_reason,
             "rounds_used": _model_rounds(conv),
             "round_limit": max_worker_turns,
-            "diff": _truncate(new_files.diff(), _MAX_DELEGATION_DIFF_CHARS),
+            "diff": _truncate(current_diff, _MAX_DELEGATION_DIFF_CHARS),
             "delegations_remaining": max_delegations - len(worker_conversations),
         }
         if conv.stop_reason == "max_turns":
@@ -235,94 +406,43 @@ def optimize_once(
                 "The worker hit its round limit before finishing; the diff may "
                 "be incomplete or unchecked. Narrow the task if you delegate again."
             )
-        return result
-
-    def _refocus(args: dict) -> dict:
-        """``refocus`` handler: full analysis of a new target, which becomes
-        the attempt's focus (for the worker's tasks and the record)."""
-        nonlocal focus_hint, focus_source
-        target = args["qualname"]
-        emit(f"supervisor refocusing on {target}…")
-        fa = brief_mod.analyze_focus(
-            venv_python, extraction_path, target, cwd=ws.repo_dir, descend=False
-        )
-        if fa.focus is None:
-            return {"error": f"could not analyze {target!r} (not called by run()?)"}
-        focus_hint = fa.focus
-        focus_source = (fa.source_location, fa.source) if fa.source else None
-        focus_chain.append(f"{fa.chain[0]} (refocus)")
-        return {"focus": fa.focus.qualname or fa.focus.funcname, "analysis": fa.text}
-
-    candidate_measures: list[dict] = []
-    max_measures = config.budget.max_candidate_measures
-
-    def _measure_candidate(args: dict) -> dict:
-        """``measure_candidate`` handler: the orchestrator's wall-time
-        measurement of the current working tree vs this attempt's baseline."""
-        if len(candidate_measures) >= max_measures:
-            return {
-                "error": f"measurement limit reached ({max_measures}); decide "
-                "with what you have and end your turn."
-            }
-        emit(
-            f"supervisor measuring the candidate "
-            f"({len(candidate_measures) + 1}/{max_measures})…"
-        )
-        try:
-            wt, vr = walltime.measure(
-                venv_python, extraction_path, repeats=repeats, cwd=ws.repo_dir
-            )
-        except DriverError as e:
-            result = {
-                "error": "the harness crashed with the current changes: "
-                + (e.stderr or e.stdout or "")[-800:]
-            }
-        else:
-            rel = _relative_walltime_improvement(baseline_wt, wt)
-            result = {
-                "baseline_median_us": round(baseline_wt.median_seconds * 1e6, 2),
-                "candidate_median_us": round(wt.median_seconds * 1e6, 2),
-                "improvement": f"{rel:+.1%}" if rel is not None else None,
-                "threshold": f"{threshold:.0%}",
-                "verify_passed": vr.passed,
-                "peak_memory_bytes": {
-                    "baseline": baseline_wt.peak_memory_bytes,
-                    "candidate": wt.peak_memory_bytes,
-                },
-            }
-            if stacked:
-                total = _relative_walltime_improvement(reference.walltime, wt)
-                result["vs_unchanged_code"] = {
-                    "median_us": round(reference.walltime.median_seconds * 1e6, 2),
-                    "improvement": f"{total:+.1%}" if total is not None else None,
-                    "threshold": f"{threshold:.0%}",
-                }
-                result["min_step"] = f"{min_step:.0%} (the 'improvement' above)"
-            if not vr.passed:
-                result["verify_error"] = (vr.error or "")[-800:]
-            if primary_metric == "callgrind_instructions":
-                result["note"] = (
-                    "The gate uses Callgrind instructions, which this quick "
-                    "wall-time check doesn't measure; they usually move together."
-                )
-        candidate_measures.append(result)
-        result["measures_remaining"] = max_measures - len(candidate_measures)
-        if result["measures_remaining"] == 0:
-            # Seen live: after the last measurement the supervisor kept
+        if current_diff.strip() and current_diff != last_snapshot_diff:
+            result["candidate"] = _candidate_snapshot()
+            # The formatter may have changed the tree; compare against that.
+            last_snapshot_diff = new_files.diff()
+        if result["delegations_remaining"] == 0:
+            # Seen live: with nothing left to try, the supervisor kept
             # reading source for several rounds (each re-sending a 40k+
             # context) without changing the outcome.
             result["next_step"] = (
-                "That was your last measurement. Decide now: end your turn "
-                "with your final summary (the orchestrator measures and gates "
-                "the current tree), or delegate one last, specific fix. Don't "
-                "read more source or profile."
+                "That was your last delegation. End your turn now with your "
+                "final summary (the orchestrator measures and gates the "
+                "current tree). Don't read more source or profile."
             )
         return result
+
+    def _refocus(args: dict) -> dict:
+        """``refocus`` handler: the focus battery for a new target, which
+        becomes the attempt's focus (for the worker's tasks and the record)."""
+        nonlocal focus_hint, focus_source
+        target = args["qualname"]
+        emit(f"supervisor refocusing on {target}… (analysis battery)")
+        snap = battery_mod.snapshot(
+            venv_python, extraction_path, target, cwd=ws.repo_dir, descend=False
+        )
+        if snap.error or snap.focus is None:
+            return {"error": f"could not analyze {target!r} (not called by run()?)"}
+        focus_hint = snap.focus
+        focus_source = (snap.source_location, snap.source) if snap.source else None
+        focus_chain.append(f"{snap.chain[0]} (refocus)")
+        return {
+            "focus": snap.focus.qualname or snap.focus.funcname,
+            "analysis": battery_mod.format_focus(snap),
+        }
 
     supervisor_tools = registry.build_supervisor_tools(
         delegate=_delegate,
         refocus=_refocus,
-        measure=_measure_candidate,
         **worker_kwargs,
     )
     system_prompt = _build_system_prompt(
@@ -332,29 +452,8 @@ def optimize_once(
         tools=supervisor_tools,
         max_delegations=max_delegations,
         max_worker_turns=max_worker_turns,
-        max_measures=max_measures,
         stacked_min_step=min_step if stacked else None,
     )
-    focus_brief = None
-    if focus_hint is not None:
-        emit("analyzing the focus (call graph, descent, line profile)…")
-        fa = brief_mod.analyze_focus(
-            venv_python,
-            extraction_path,
-            brief_mod.location(focus_hint),
-            cwd=ws.repo_dir,
-            avoid=set(explored),
-        )
-        if fa.focus is None:
-            emit("focus analysis unavailable; continuing without the brief")
-        else:
-            focus_brief = fa.text
-            focus_chain.extend(fa.chain)
-            if len(fa.chain) > 1:
-                emit("focus descended: " + " → ".join(fa.chain))
-            focus_hint = fa.focus
-            if fa.source:
-                focus_source = (fa.source_location, fa.source)
     user_message = _build_user_message(
         extraction_path=extraction_path,
         baseline_wt=baseline_wt,
@@ -383,11 +482,53 @@ def optimize_once(
         f"{len(worker_conversations)} delegation(s)"
     )
 
+    # Format the final candidate too (edits after the last snapshot). Then
+    # lint it; remaining findings go to the worker (budget.max_lint_rounds),
+    # whose fix is formatted again. The measurement below judges this code.
+    _format_candidate()
+    lint_left: str | None = None
+    lr = _lint_candidate()
+    lint_rounds = 0
+    while lr is not None and not lr.ok:
+        if lint_rounds >= config.budget.max_lint_rounds:
+            lint_left = lr.output
+            emit("lint findings remain after the lint-fix round(s)")
+            break
+        lint_rounds += 1
+        emit(f"worker fixing lint findings (round {lint_rounds})…")
+        worker_conversations.append(
+            run_conversation(
+                models.worker.provider,
+                model=models.worker.model_id,
+                system=_build_worker_system_prompt(
+                    tools=worker_tools, max_worker_turns=max_worker_turns
+                ),
+                initial_user_message=_build_worker_message(
+                    extraction_path=extraction_path,
+                    focus_hint=focus_hint,
+                    task=format_mod.lint_fix_task(lr.output, _changed_paths()),
+                    focus_source=None,
+                    source_may_be_stale=True,
+                ),
+                tools=worker_tools,
+                max_turns=max_worker_turns,
+                on_progress=lambda msg: emit(f"  worker: {msg}"),
+            )
+        )
+        _format_candidate()
+        lr = _lint_candidate()
     diff = new_files.diff()
     new_paths = new_files.all_seen()
 
+    block_on_review = config.measurement.block_not_recommended
+
     def _review(*, accepted: bool) -> review_mod.PatchReview:
-        emit("supervisor reviewing the patch (advisory)…")
+        # The review gates only patches that passed the measurement gate.
+        gating = accepted and block_on_review
+        emit(
+            "supervisor reviewing the patch "
+            f"({'part of the gate' if gating else 'advisory'})…"
+        )
         rv = review_mod.review_patch(
             models=models,
             diff=diff,
@@ -398,6 +539,7 @@ def optimize_once(
             gate_metric=primary_metric,
             threshold=threshold,
             accepted=accepted,
+            gating=gating,
             focus_label=(focus_hint.qualname or focus_hint.funcname)
             if focus_hint
             else None,
@@ -510,6 +652,7 @@ def optimize_once(
             reverted_paths=revert.reverted_paths,
             total_improvement=total_primary,
             reference_label=ref_label,
+            lint_output=lint_left,
         )
 
     reason = _gate_rejection(
@@ -519,9 +662,14 @@ def optimize_once(
         min_step=min_step if stacked else None,
         label=_metric_label(gate_metric),
     )
+    # Review before reverting so read_source sees the patched code. A
+    # `not_recommended` verdict rejects a patch that passed the measurement
+    # gate (measurement.block_not_recommended): verify() only covers the
+    # harness's data, and the review can catch behavior changes it misses.
+    patch_review = _review(accepted=reason is None)
+    if reason is None and block_on_review and patch_review.verdict == "not_recommended":
+        reason = _review_rejection(patch_review)
     if reason is not None:
-        # Review before reverting so read_source sees the patched code.
-        patch_review = _review(accepted=False)
         revert = git.git_revert_all(ws.repo_dir, new_paths)
         return OptimizationResult(
             accepted=False,
@@ -549,10 +697,10 @@ def optimize_once(
             review=patch_review,
             total_improvement=total_primary,
             reference_label=ref_label,
+            lint_output=lint_left,
         )
 
-    # Accept: review (advisory), then commit the changed files.
-    patch_review = _review(accepted=True)
+    # Accept: commit the changed files.
     changed_paths = _diff_paths(ws.repo_dir, diff)
     stack_note = (
         f"; -{total_primary:.0%} vs unchanged code" if total_primary is not None else ""
@@ -587,7 +735,16 @@ def optimize_once(
         review=patch_review,
         total_improvement=total_primary,
         reference_label=ref_label,
+        lint_output=lint_left,
     )
+
+
+def _review_rejection(review: review_mod.PatchReview) -> str:
+    """Rejection reason for a patch the review blocked (first line kept
+    short: reports show only the first line)."""
+    summary = " ".join(review.summary.split())
+    first = summary.split(". ")[0][:300] if summary else ""
+    return "supervisor review: not_recommended" + (f" — {first}" if first else "")
 
 
 def _gate_rejection(
@@ -710,6 +867,7 @@ def _diff_paths(repo_dir: Path, diff: str) -> list[Path]:
 
 # Cap on the diff returned to the supervisor after each delegation.
 _MAX_DELEGATION_DIFF_CHARS = 20_000
+_MAX_CANDIDATE_PROFILE_CHARS = 7_000
 
 
 def _model_rounds(conv: ConversationResult) -> int:
@@ -788,27 +946,34 @@ Make the FIRST delegation complete, so it is usually the only one:
 Use further delegations only to fix a specific problem you see in the
 returned diff (or to revert), with equally concrete instructions.
 
-Analysis: start from the orchestrator's focus analysis in the first message.
-If one in-repo callee dominated the profiled function, the focus has already
-been moved down to it (the descent chain is shown); the analysis includes the
-deep call tree below the final focus, its hottest lines, and its source,
-so you usually don't need to re-read it. `call_graph` with no qualname shows
-the whole run's call tree (every function above 0.5% of the time, with time
-per call edge and self time): check it for hot spots deeper than, or outside,
-the focus before settling on a fix. To move the focus yourself, e.g. back up the chain to a
-caller where a batched or cached fix belongs, or to a different hot callee,
-call `refocus` (one call returns the full analysis of the new target). For
-narrower detail use `profile_lines` (line hot spots in a function),
-`call_graph` (the call tree below one function), and `profile_sampling` when the code is many
-small calls or NumPy/C-heavy (cProfile's overhead distorts both). Profile
-only to locate work. To check whether a candidate patch is good enough, call
-`measure_candidate` (at most {max_measures} times): it runs the orchestrator's
-own wall-time measurement of the current tree against this attempt's
-baseline and reports the improvement vs the {threshold:.0%} threshold and
-whether verify() passes. Never use the profilers to estimate a patch's gain.
+Analysis comes to you automatically: the orchestrator runs a fixed battery
+(call tree, hottest lines, sampling profile) so you don't need tool calls
+for it.
+- The first message has the focus battery. If one in-repo callee dominated
+  the profiled function, the focus was already moved down to it (the descent
+  chain is shown). It includes the deep call tree below the final focus
+  (time per call edge and self time), the focus's hottest lines and source,
+  and a sampling profile of run() that charges C/NumPy time to the calling
+  line. Check the tree for hot spots deeper than the focus.
+- `refocus` moves the focus, e.g. up the chain to a caller where a batched
+  or cached fix belongs, or to a different hot function, and returns the
+  same battery for it.
+- Every delegation that changes code returns a `candidate` snapshot: the
+  orchestrator's own wall-time measurement of the current tree against this
+  attempt's baseline (improvement vs the {threshold:.0%} threshold, verify(),
+  peak memory), the hot functions whose time moved most, and the call tree,
+  hottest lines and sampling profile on the new code. Decide from it; never
+  use the profilers to estimate a patch's gain. If the repo's formatter is
+  configured, the candidate is formatted first (noted under `formatted`);
+  lint autofixes can change behavior, so a failed verify() right after
+  formatting may need a small fix delegation.
+- The profiling tools (`profile_lines`, `call_graph`, `profile_sampling`,
+  `profile_cprofile`) are only for detail the battery lacks, e.g. the lines
+  of a function other than the focus, or the whole run's tree
+  (`call_graph` with no qualname).
 Keep tool calls few, since each round re-sends the whole conversation. Once
-the work is done or your measurements are used up, end your turn promptly
-with your final summary instead of reading more code.
+a candidate clears the threshold, or further work is unlikely to, end your
+turn promptly with your final summary instead of reading more code.
 
 Tools available (each tool's full JSON Schema is sent alongside this prompt):
 {tools_section}
@@ -915,7 +1080,6 @@ def _build_system_prompt(
     tools: list[ToolDefinition],
     max_delegations: int = 4,
     max_worker_turns: int = 20,
-    max_measures: int = 2,
     stacked_min_step: float | None = None,
 ) -> str:
     label = _metric_label(primary_metric)
@@ -933,7 +1097,6 @@ def _build_system_prompt(
         tools_section=_format_tools_section(tools),
         max_delegations=max_delegations,
         max_worker_turns=max_worker_turns,
-        max_measures=max_measures,
     )
     if stacked_min_step is not None:
         base += (

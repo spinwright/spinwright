@@ -95,6 +95,10 @@ def _report(result: opt_mod.OptimizationResult) -> None:
             f"  peak memory/call:   {bw.peak_memory_bytes:,} B → "
             f"{cw.peak_memory_bytes:,} B"
         )
+    if result.lint_output:
+        print("  lint findings remain (after the worker's lint-fix rounds):")
+        for line in result.lint_output.splitlines()[:20]:
+            print(f"    {line}")
     if result.commit_sha:
         print(f"  commit:    {result.commit_sha}")
     if result.reverted_paths:
@@ -112,10 +116,10 @@ def _report(result: opt_mod.OptimizationResult) -> None:
         )
     for i, m in enumerate(result.candidate_measures, start=1):
         if "error" in m:
-            print(f"  supervisor measure #{i}: error")
+            print(f"  candidate snapshot #{i}: error")
         else:
             print(
-                f"  supervisor measure #{i}: {m['improvement']} wall time "
+                f"  candidate snapshot #{i}: {m['improvement']} wall time "
                 f"(verify {'passed' if m['verify_passed'] else 'FAILED'})"
             )
     if result.review is not None:

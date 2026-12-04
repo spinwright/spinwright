@@ -2,7 +2,7 @@
 the callers and callees of one function; emits JSON.
 
 Usage:
-    python call_graph_driver.py <extraction_path> <target> <iterations> <limit>
+    python call_graph_driver.py <extraction_path> <target> <iterations> <limit> [<budget_seconds>]
 
 ``target`` is either a dotted qualname or an explicit ``file:line:funcname``
 key (as used for cProfile focus entries whose qualname is unknown).
@@ -26,11 +26,15 @@ _label = _sw_common.pstats_label
 def main() -> int:
     extraction_path, target = sys.argv[1], sys.argv[2]
     iterations, limit = int(sys.argv[3]), int(sys.argv[4])
+    budget = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
     _sw_common.setup_path()
     try:
         mod = _sw_common.load_extraction(extraction_path)
         key = _target_key(target)
         state = mod.setup()
+        iterations = _sw_common.budget_iterations(
+            mod.run, state, max_iterations=iterations, budget_seconds=budget
+        )
         profiler = cProfile.Profile()
         profiler.enable()
         for _ in range(iterations):

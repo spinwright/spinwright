@@ -171,15 +171,15 @@ the next step on success.
 Picks a focus (the hottest in-repo function, as `run` does; `--no-focus`
 skips this) and measures the baseline. If one in-repo callee dominates the
 focus (≥ 70% of its time), the focus moves down to it, repeatedly, so thin
-wrappers are skipped. It then computes a short **focus brief**: the descent
-chain, the call tree below the final function, its hottest lines and source. Then
-it runs the supervisor, which starts from the brief and can dig deeper with
-read-only analysis tools: cProfile, `profile_lines` (line_profiler),
-`call_graph` (the deep call tree of the whole run or one function, with
-time per call edge, like gprof2dot), `profile_sampling` (pyinstrument), and `refocus` to move the
-focus elsewhere with one call. To check a delegated patch before finishing, it
-can call `measure_candidate` (spinwright's own wall-time measurement against
-the baseline, at most `budget.max_candidate_measures` times, default 2). It decides on ONE optimization, and hands the implementation
+wrappers are skipped. It then runs a fixed **analysis battery** on
+the final function: the deep call tree below it (time per call edge, like
+gprof2dot), its hottest lines and source, and a pyinstrument sampling
+profile. The same battery runs on `refocus` and, together with spinwright's
+own wall-time measurement and a list of the hot functions whose time moved,
+after every delegation that changes code. So the supervisor sees the effect
+of each change without spending tool calls; the profiling tools
+(`profile_cprofile`, `profile_lines`, `call_graph`, `profile_sampling`)
+remain for deep dives. It decides on ONE optimization, and hands the implementation
 to the worker with `delegate_to_worker`. The worker edits files (existing or
 new modules) and sanity-checks, and the supervisor inspects the returned diff,
 delegating fixes if needed (at most `budget.max_worker_delegations`, default
@@ -191,11 +191,14 @@ patches are already applied, the new patch must also add at least
 together but a near-zero change can't ride on earlier gains. Otherwise it
 reverts everything.
 
-Whenever the candidate was measured with `verify()` passing, accepted or not,
-the supervisor also writes an **advisory review**: `recommend`, `neutral`, or
-`not_recommended`, with short assessments of performance (is the gain
-general?), complexity, and memory (using the measured peak memory). The review
-never changes acceptance; it's shown in the output and the PR.
+Whenever the candidate was measured with `verify()` passing, the supervisor
+also writes a **review**: `recommend`, `neutral`, or `not_recommended`, with
+short assessments of performance (is the gain general?), complexity, and
+memory (using the measured peak memory). For a patch that cleared the
+threshold the review is part of the gate: `not_recommended` (e.g. a behavior
+change `verify()` didn't catch) rejects and reverts it
+(`measurement.block_not_recommended`, default true). The review is shown in
+the output and the PR.
 
 ```sh
 spinwright optimize <workspace> --extraction <stem>
@@ -231,9 +234,17 @@ Use it to keep CI runtime sane when the full suite is large.
 most-improved unaccepted attempt is committed so you can see what the model
 tried (handy when comparing models).
 
+`--lint-command 'ruff check --output-format concise'` (or `[pr] lint_command`)
+runs a check-only linter on the changed files; its findings go back to the
+worker to fix (the harness at extraction, the patch before it is measured),
+rather than being autofixed after acceptance.
+
 `--format-command 'ruff format'` (or `[pr] format_command`) runs a
-formatter as the last step before the PR, through a shell with the workspace
-venv on `PATH` (use the repo's own entry point if it has one; steps can be
+formatter on each candidate *before* it is measured (so `verify()`, the gate
+and the review judge the formatted code, and lint autofixes that change
+behavior are caught), and once more after the loop for the extraction
+harness (dropped if the harness's sanity check then fails). It runs through
+a shell with the workspace venv on `PATH` (use the repo's own entry point if it has one; steps can be
 chained, e.g. `ruff check --fix --exit-zero && nox -s format`). It covers the
 run's patches and its extraction harness. The
 GitHub Action defaults to `ruff format`; local runs opt in. Formatting of the files spinwright changed is committed; anything
@@ -296,6 +307,7 @@ slow_threshold_seconds = 0.001
 improvement_threshold = 0.20   # vs the unchanged code
 min_step_improvement = 0.05    # each stacked patch's own step
 min_run_seconds = 0.001        # extraction: minimum time per run() call
+block_not_recommended = true   # a not_recommended patch review rejects
 walltime_repeats = 3
 
 [budget]
@@ -303,7 +315,7 @@ max_patches_proposed = 1     # optimization iterations per `run`
 max_extraction_turns = 100   # turn cap per LLM conversation (any role)
 max_worker_delegations = 4   # delegate_to_worker calls per attempt
 max_worker_turns = 20        # model rounds per delegated worker conversation
-max_candidate_measures = 2   # supervisor measure_candidate calls per attempt
+max_candidate_measures = 2   # deprecated, ignored (candidates are measured after each delegation)
 max_extraction_revisions = 1 # worker revisions after the supervisor's harness review
 max_extraction_sizing_rounds = 2 # worker rounds to reach min_run_seconds
 max_wall_clock_minutes = 15
@@ -379,6 +391,7 @@ tab). Useful inputs:
 | `model` | blank | one spec for both roles (the two above take precedence) |
 | `always_publish` | false | Open a review PR even when no patch clears the gate |
 | `format_command` | `ruff format` | Formatter run on spinwright's changes before the PR; use the repo's own entry point if it has one (e.g. `nox -s format`), or `''` to skip |
+| `lint_command` | blank | Check-only linter on spinwright's changes (e.g. `ruff check --output-format concise`); findings go to the worker to fix before measuring |
 
 The reusable workflow also accepts `skip_regression` (default **true**, since
 full suites are slow and flaky in CI), `ollama_host` (self-hosted Ollama URL;

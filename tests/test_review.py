@@ -1,4 +1,5 @@
-"""Supervisor reviews (advisory) and model-role resolution."""
+"""Supervisor reviews (the patch review gates; the harness review is
+advisory) and model-role resolution."""
 
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ def _wt(median: float, peak: int | None) -> WalltimeResult:
     )
 
 
-def _review(client: FakeProvider) -> review.PatchReview:
+def _review(client: FakeProvider, *, gating: bool = False) -> review.PatchReview:
     return review.review_patch(
         models=ModelRoles.same(client, "claude-test"),
         diff="diff --git a/x.py b/x.py\n+fast = True\n",
@@ -42,6 +43,7 @@ def _review(client: FakeProvider) -> review.PatchReview:
         gate_metric="walltime_median",
         threshold=0.2,
         accepted=True,
+        gating=gating,
         focus_label="pkg.mod.slow",
         agent_summary="Vectorized the loop.",
         venv_python=PY,
@@ -61,6 +63,19 @@ def test_review_patch_captures_submit_review():
     assert "peak memory" in msg and "+200.0%" in msg
     assert "+fast = True" in msg
     assert "Vectorized the loop." in msg
+
+
+def test_review_prompt_says_whether_the_verdict_gates():
+    for gating, expected, absent in (
+        (True, "part of the gate", "advisory"),
+        (False, "advisory", "part of the gate"),
+    ):
+        client = FakeProvider()
+        client.messages.queue(*review_turns("neutral"))
+        _review(client, gating=gating)
+        system = str(client.messages.calls[0]["system"])
+        assert expected in system and absent not in system
+        assert "Measurement gate: passed" in str(client.messages.calls[0]["messages"])
 
 
 def test_review_patch_without_submit_falls_back_to_text():

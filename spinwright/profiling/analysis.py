@@ -28,6 +28,9 @@ from spinwright.repo import venv as venv_mod
 _DRIVERS = Path(drivers.__file__).parent
 
 LINE_PROFILE_MAX_LINES = 40
+# Unprofiled seconds of run() calls each driver may spend (iteration counts
+# are maxima, cut to fit; see _sw_common.budget_iterations).
+PROFILE_BUDGET_SECONDS = 1.0
 CALL_GRAPH_LIMIT = 10
 CALL_TREE_NODE_THRESHOLD = 0.005  # gprof2dot's --node-thres 0.5 (percent)
 CALL_TREE_MAX_NODES = 50
@@ -44,6 +47,7 @@ def line_profile(
     iterations: int = 50,
     max_lines: int = LINE_PROFILE_MAX_LINES,
     source_chars: int = 0,
+    budget_seconds: float = PROFILE_BUDGET_SECONDS,
     timeout_seconds: float = 180.0,
 ) -> dict:
     """``qualname`` may also be a ``file:line:funcname`` location. With
@@ -60,6 +64,7 @@ def line_profile(
             str(iterations),
             str(max_lines),
             str(source_chars),
+            str(budget_seconds),
         ],
         cwd=cwd,
         timeout_seconds=timeout_seconds,
@@ -74,13 +79,20 @@ def call_graph(
     cwd: Path,
     iterations: int = 200,
     limit: int = CALL_GRAPH_LIMIT,
+    budget_seconds: float = PROFILE_BUDGET_SECONDS,
     timeout_seconds: float = 180.0,
 ) -> dict:
     """``target`` is a dotted qualname or a ``file:line:funcname`` key."""
     return _run(
         "call_graph_driver.py",
         venv_python,
-        [str(extraction_path), target, str(iterations), str(limit)],
+        [
+            str(extraction_path),
+            target,
+            str(iterations),
+            str(limit),
+            str(budget_seconds),
+        ],
         cwd=cwd,
         timeout_seconds=timeout_seconds,
     )
@@ -97,6 +109,7 @@ def call_tree(
     edge_threshold: float | None = None,
     max_nodes: int = CALL_TREE_MAX_NODES,
     max_chars: int = CALL_TREE_MAX_CHARS,
+    budget_seconds: float = PROFILE_BUDGET_SECONDS,
     timeout_seconds: float = 180.0,
 ) -> dict:
     """The deep call graph below ``target`` (a dotted qualname, a
@@ -117,6 +130,7 @@ def call_tree(
             str(edge_threshold),
             str(max_nodes),
             str(max_chars),
+            str(budget_seconds),
         ],
         cwd=cwd,
         timeout_seconds=timeout_seconds,

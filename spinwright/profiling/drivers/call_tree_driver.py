@@ -4,7 +4,7 @@ gprof2dot draws, as lean text); emits JSON.
 
 Usage:
     python call_tree_driver.py <extraction_path> <target> <iterations>
-        <node_threshold> <edge_threshold> <max_nodes> <max_chars>
+        <node_threshold> <edge_threshold> <max_nodes> <max_chars> [<budget_seconds>]
 
 ``target`` is a dotted qualname, a ``file:line:funcname`` key, or "" for the
 harness's run(). Thresholds are fractions of run()'s total time.
@@ -259,6 +259,7 @@ def main() -> int:
     iterations = int(sys.argv[3])
     node_threshold, edge_threshold = float(sys.argv[4]), float(sys.argv[5])
     max_nodes, max_chars = int(sys.argv[6]), int(sys.argv[7])
+    budget = float(sys.argv[8]) if len(sys.argv) > 8 else 0.0
     _sw_common.setup_path()
     try:
         mod = _sw_common.load_extraction(extraction_path)
@@ -266,6 +267,9 @@ def main() -> int:
         run_key = (code.co_filename, code.co_firstlineno, code.co_name)
         root = _sw_common.pstats_key(target) if target else run_key
         state = mod.setup()
+        iterations = _sw_common.budget_iterations(
+            mod.run, state, max_iterations=iterations, budget_seconds=budget
+        )
         profiler = cProfile.Profile()
         profiler.enable()
         for _ in range(iterations):

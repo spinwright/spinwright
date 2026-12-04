@@ -172,7 +172,9 @@ _DEFAULT_TEST = """
 
 
 def _config(
-    corpus_dir: str = "extractions", min_run_seconds: float = 0.0
+    corpus_dir: str = "extractions",
+    min_run_seconds: float = 0.0,
+    lint_command: str = "",
 ) -> cfg_mod.Config:
     # min_run_seconds=0 disables the sizing check except in the sizing tests,
     # whose scripted turns include the worker's sizing round.
@@ -181,6 +183,7 @@ def _config(
             "corpus": {"dir": corpus_dir},
             "budget": {"max_extraction_turns": 6},
             "measurement": {"min_run_seconds": min_run_seconds},
+            "pr": {"lint_command": lint_command},
         }
     )
 
@@ -661,3 +664,62 @@ def test_extraction_prompt_states_the_minimum():
     prompt = extract._build_system_prompt(min_run_seconds=0.002)
     assert "at least 2 ms" in prompt and "2-40 ms" in prompt
     assert "__MIN_RUN_MS__" not in prompt and "__AIM_MS__" not in prompt
+
+
+# ---------------------------------------------------------------------------
+# Lint: [pr] lint_command findings on the harness go back to the worker
+# ---------------------------------------------------------------------------
+
+# Check-only stand-in linter: flags files containing BADLINT.
+_LINT = (
+    f'{sys.executable} -c "import sys; '
+    "bad = [p for p in sys.argv[1:] if 'BADLINT' in open(p).read()]; "
+    "[print(p + ':1:1: X001 BADLINT found') for p in bad]; "
+    'sys.exit(1 if bad else 0)"'
+)
+
+
+def test_harness_lint_findings_get_a_worker_fix_round(tmp_path: Path):
+    ws = _make_workspace(tmp_path, _DEFAULT_TEST)
+    target = _harness_path(ws)
+    client = FakeClient()
+    client.messages.queue(
+        *_write_turns(target, "# BADLINT\n" + _GOOD_EXTRACTION, "w1"),
+        *_write_turns(target, _GOOD_EXTRACTION, "w2"),  # the lint fix
+        *_extraction_review("approve", "ok"),
+    )
+    result = extract.extract(
+        ws=ws,
+        nodeid="tests/test_mod.py::test_sum_of_squares",
+        config=_config(lint_command=_LINT),
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.success, result.failure_reason
+    fix_msg = client.messages.calls[2]["messages"][0]["content"][0]["text"]
+    assert "X001 BADLINT found" in fix_msg and "linter reports" in fix_msg
+    assert "BADLINT" not in target.read_text()
+    assert "Lint (" in result.notes_path.read_text()
+    assert "clean" in result.notes_path.read_text()
+    assert not client.messages.responses
+
+
+def test_harness_lint_findings_left_after_the_rounds_are_noted(tmp_path: Path):
+    ws = _make_workspace(tmp_path, _DEFAULT_TEST)
+    target = _harness_path(ws)
+    bad = "# BADLINT\n" + _GOOD_EXTRACTION
+    client = FakeClient()
+    client.messages.queue(
+        *_write_turns(target, bad, "w1"),
+        *_write_turns(target, bad, "w2"),  # the fix round doesn't fix it
+        *_extraction_review("approve", "ok"),
+    )
+    result = extract.extract(
+        ws=ws,
+        nodeid="tests/test_mod.py::test_sum_of_squares",
+        config=_config(lint_command=_LINT),
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.success  # lint never blocks the harness
+    notes = result.notes_path.read_text()
+    assert "findings remain" in notes and "X001 BADLINT found" in notes
+    assert not client.messages.responses

@@ -316,6 +316,178 @@ def test_accepted_when_improvement_exceeds_threshold(tmp_path: Path):
     assert "spinwright: optimize" in log[0]
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("block", [True, False])
+def test_not_recommended_review_blocks_acceptance(tmp_path: Path, block: bool):
+    """The sleep removal clears the threshold, but the review says
+    not_recommended: by default that rejects and reverts the patch; with
+    measurement.block_not_recommended = false it's accepted (advisory)."""
+    ws, ext_path = _make_workspace(tmp_path)
+    cfg = cfg_mod.from_dict(
+        {
+            "measurement": {
+                "improvement_threshold": 0.20,
+                "walltime_repeats": 3,
+                "block_not_recommended": block,
+            },
+            "budget": {"max_extraction_turns": 6},
+        }
+    )
+    target = ws.repo_dir / "target_pkg" / "__init__.py"
+    original = target.read_text()
+    client = FakeClient()
+    client.messages.queue(
+        *delegated(
+            tool_turn(
+                "edit_file",
+                {
+                    "path": str(target.resolve()),
+                    "old_string": _FAST_TARGET_REPLACEMENT[0],
+                    "new_string": _FAST_TARGET_REPLACEMENT[1],
+                },
+                tool_id="e1",
+            ),
+            text_turn("removed the sleep"),
+            review="not_recommended",
+        )
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert result.relative_improvement > 0.20  # the measurement gate passed
+    assert result.review.verdict == "not_recommended"
+    review_system = str(client.messages.calls[-2]["system"])
+    if block:
+        assert not result.accepted and result.commit_sha is None
+        assert result.rejection_reason.startswith("supervisor review: not_recommended")
+        assert target.read_text() == original  # reverted
+        assert "part of the gate" in review_system
+    else:
+        assert result.accepted and result.commit_sha is not None
+        assert "advisory" in review_system
+    assert not client.messages.responses
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("breaks", [False, True])
+def test_candidate_is_formatted_before_it_is_measured(tmp_path: Path, breaks: bool):
+    """[pr] format_command runs on the candidate before the final measurement,
+    so verify() and the gate judge the formatted code: a harmless formatter's
+    change lands in the committed diff, and a "fix" that breaks behavior is
+    caught (rejected) instead of shipped."""
+    ws, ext_path = _make_workspace(tmp_path)
+    if breaks:  # like ruff's `if len(a):` → `if a:` on a NumPy array
+        script = "p.write_text(t.replace('return sum(', 'return -sum('))"
+    else:
+        script = "p.write_text(t.replace('def sum_squares(n):', 'def sum_squares(n):  # fmt'))"
+    fmt = (
+        f'{sys.executable} -c "import pathlib; p = '
+        f"pathlib.Path('target_pkg/__init__.py'); t = p.read_text(); {script}\""
+    )
+    cfg = cfg_mod.from_dict(
+        {
+            "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
+            "budget": {"max_extraction_turns": 6},
+            "pr": {"format_command": fmt},
+        }
+    )
+    target = ws.repo_dir / "target_pkg" / "__init__.py"
+    client = FakeClient()
+    client.messages.queue(
+        *delegated(
+            tool_turn(
+                "edit_file",
+                {
+                    "path": str(target.resolve()),
+                    "old_string": _FAST_TARGET_REPLACEMENT[0],
+                    "new_string": _FAST_TARGET_REPLACEMENT[1],
+                },
+                tool_id="e1",
+            ),
+            text_turn("removed the sleep"),
+            review=None if breaks else "recommend",
+        )
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    # The delegation's candidate snapshot was already taken on formatted code.
+    assert "reformatted" in result.candidate_measures[0]["formatted"]
+    assert result.candidate_measures[0]["verify_passed"] is (not breaks)
+    if breaks:
+        assert not result.accepted
+        assert result.rejection_reason == "candidate verify() failed"
+        assert "return -sum(" in result.diff  # the formatted code was judged
+    else:
+        assert result.accepted, result.rejection_reason
+        assert "# fmt" in result.diff and "time.sleep" in result.diff
+    assert not client.messages.responses
+
+
+@pytest.mark.slow
+def test_lint_findings_go_to_the_worker_before_measuring(tmp_path: Path):
+    """[pr] lint_command is check-only: the snapshot shows its findings, and
+    those left when the supervisor finishes go to a worker fix round; the
+    fixed (lint-clean) code is what gets measured and committed."""
+    ws, ext_path = _make_workspace(tmp_path)
+    lint = (
+        f'{sys.executable} -c "import sys; '
+        "bad = [p for p in sys.argv[1:] if 'BADLINT' in open(p).read()]; "
+        "[print(p + ':1:1: X001 BADLINT found') for p in bad]; "
+        'sys.exit(1 if bad else 0)"'
+    )
+    cfg = cfg_mod.from_dict(
+        {
+            "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
+            "budget": {"max_extraction_turns": 6},
+            "pr": {"lint_command": lint},
+        }
+    )
+    target = ws.repo_dir / "target_pkg" / "__init__.py"
+    path = str(target.resolve())
+    client = FakeClient()
+    client.messages.queue(
+        tool_turn("delegate_to_worker", {"task": "remove the sleep"}, tool_id="d1"),
+        tool_turn(
+            "edit_file",
+            {
+                "path": path,
+                "old_string": _FAST_TARGET_REPLACEMENT[0],
+                "new_string": "# BADLINT\n    ",
+            },
+            tool_id="e1",
+        ),
+        text_turn("removed the sleep"),
+        text_turn("done"),  # supervisor ends with a lint finding left
+        tool_turn(  # the automatic lint-fix round
+            "edit_file",
+            {"path": path, "old_string": "# BADLINT\n    ", "new_string": ""},
+            tool_id="e2",
+        ),
+        text_turn("removed the flagged comment"),
+        *review_turns("recommend"),
+    )
+    result = optimize.optimize_once(
+        ws=ws,
+        extraction_path=ext_path,
+        config=cfg,
+        models=ModelRoles.same(client, "claude-test"),
+    )
+    assert "X001 BADLINT found" in result.candidate_measures[0]["lint"]
+    fix_task = client.messages.calls[4]["messages"][0]["content"][0]["text"]
+    assert "linter reports" in fix_task and "X001 BADLINT found" in fix_task
+    assert len(result.worker_conversations) == 2  # delegation + lint round
+    assert result.accepted, result.rejection_reason
+    assert "BADLINT" not in result.diff and result.lint_output is None
+    assert not client.messages.responses
+
+
 # ---------------------------------------------------------------------------
 # LLM makes no edits → rejected
 # ---------------------------------------------------------------------------
@@ -560,20 +732,23 @@ def test_supervisor_refocus_becomes_the_attempt_focus(tmp_path: Path):
 
 
 @pytest.mark.slow
-def test_supervisor_measure_candidate_and_limit(tmp_path: Path):
-    """measure_candidate reports the improvement of the current tree against
-    the attempt's baseline; calls beyond max_candidate_measures error out."""
+def test_delegations_return_candidate_snapshots(tmp_path: Path):
+    """A delegation that changes nothing returns no candidate; one that
+    changes the tree returns the orchestrator's measurement plus the profile
+    battery on the new code, and the last delegation nudges to finish."""
     ws, ext_path = _make_workspace(tmp_path)
     cfg = cfg_mod.from_dict(
         {
             "measurement": {"improvement_threshold": 0.20, "walltime_repeats": 3},
-            "budget": {"max_extraction_turns": 8, "max_candidate_measures": 1},
+            "budget": {"max_extraction_turns": 8, "max_worker_delegations": 2},
         }
     )
     target_file = str((ws.repo_dir / "target_pkg" / "__init__.py").resolve())
     client = FakeClient()
     client.messages.queue(
-        tool_turn("delegate_to_worker", {"task": "remove the sleep"}, tool_id="d1"),
+        tool_turn("delegate_to_worker", {"task": "look around"}, tool_id="d1"),
+        text_turn("nothing to change"),
+        tool_turn("delegate_to_worker", {"task": "remove the sleep"}, tool_id="d2"),
         tool_turn(
             "edit_file",
             {
@@ -584,8 +759,6 @@ def test_supervisor_measure_candidate_and_limit(tmp_path: Path):
             tool_id="e1",
         ),
         text_turn("removed it"),
-        tool_turn("measure_candidate", {}, tool_id="m1"),
-        tool_turn("measure_candidate", {}, tool_id="m2"),
         text_turn("good enough"),
         *review_turns("recommend"),
     )
@@ -596,16 +769,20 @@ def test_supervisor_measure_candidate_and_limit(tmp_path: Path):
         models=ModelRoles.same(client, "claude-test"),
     )
     first = json.loads(
-        client.messages.calls[4]["messages"][-1]["content"][0]["content"]
+        client.messages.calls[2]["messages"][-1]["content"][0]["content"]
     )
-    assert first["verify_passed"] is True
-    assert float(first["improvement"].rstrip("%")) > 20
-    assert first["measures_remaining"] == 0
-    assert "last measurement" in first["next_step"]  # nudge to finish
+    assert "candidate" not in first and first["diff"] == ""
     second = json.loads(
         client.messages.calls[5]["messages"][-1]["content"][0]["content"]
     )
-    assert "measurement limit reached" in second["error"]
-    assert len(result.candidate_measures) == 1  # over-limit calls aren't recorded
+    cand = second["candidate"]
+    assert cand["verify_passed"] is True
+    assert float(cand["improvement"].rstrip("%")) > 20
+    assert "Hot-function changes vs the attempt's baseline" in cand["profile"]
+    assert "Call graph of run()" in cand["profile"]  # no focus: rooted at run()
+    assert "last delegation" in second["next_step"]
+    assert len(result.candidate_measures) == 1
     assert result.accepted
+    tools = {t["name"] for t in client.messages.calls[0]["tools"]}
+    assert "measure_candidate" not in tools
     assert not client.messages.responses

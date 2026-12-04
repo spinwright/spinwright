@@ -105,3 +105,93 @@ def test_run_cli_accepts_format_command():
         ["run", "ws", "--extraction", "x", "--format-command", "nox -s format"]
     )
     assert args.format_command == "nox -s format"
+
+
+def _dirty_candidate(tmp_path: Path) -> Workspace:
+    """A workspace with an uncommitted candidate edit to pkg/a.py."""
+    ws = _ws(tmp_path)
+    (ws.repo_dir / "pkg" / "a.py").write_text("x=1\ny=3\n")
+    return ws
+
+
+def test_format_working_tree_formats_the_candidate_in_place(tmp_path: Path):
+    ws = _dirty_candidate(tmp_path)
+    head = _git(ws.repo_dir, "rev-parse", "HEAD")
+    r = format_mod.format_working_tree(ws, "myfmt", ["pkg/a.py"])
+    assert r.error is None and r.formatted_paths == ["pkg/a.py"]
+    assert r.reverted_paths == ["pkg/b.py"]  # not part of the candidate
+    assert (ws.repo_dir / "pkg" / "a.py").read_text() == "x = 1\ny=3\n"
+    assert (ws.repo_dir / "pkg" / "b.py").read_text() == "x=1\n"
+    assert _git(ws.repo_dir, "rev-parse", "HEAD") == head  # nothing committed
+
+
+def test_format_working_tree_failure_restores_the_candidate(tmp_path: Path):
+    ws = _dirty_candidate(tmp_path)
+    r = format_mod.format_working_tree(ws, "myfmt 4", ["pkg/a.py"])
+    assert "exited 4" in r.error and not r.formatted_paths
+    assert (ws.repo_dir / "pkg" / "a.py").read_text() == "x=1\ny=3\n"
+    assert (ws.repo_dir / "pkg" / "b.py").read_text() == "x=1\n"
+
+
+def test_drop_commit_undoes_only_the_head_format_commit(tmp_path: Path):
+    ws = _ws(tmp_path)
+    r = format_mod.run_format(ws, "myfmt", since=ws.base_sha)
+    before = _git(ws.repo_dir, "rev-parse", "HEAD~1")
+    format_mod.drop_commit(ws, "0" * 40)  # not HEAD: no-op
+    assert _git(ws.repo_dir, "rev-parse", "HEAD") == r.commit_sha
+    format_mod.drop_commit(ws, r.commit_sha)
+    assert _git(ws.repo_dir, "rev-parse", "HEAD") == before
+    assert (ws.repo_dir / "pkg" / "a.py").read_text() == "x=1\ny=2\n"
+
+
+# A stand-in check-only linter: reports `x=1` (no spaces) in the given files.
+_LINT = f"""#!{sys.executable}
+import sys
+bad = [p for p in sys.argv[1:] if "x=1" in open(p).read()]
+for p in bad:
+    print(f"{{p}}:1:2: E225 missing whitespace around operator")
+sys.exit(1 if bad else 0)
+"""
+
+
+def _with_linter(ws: Workspace, body: str = _LINT) -> None:
+    lint = ws.venv_dir / "bin" / "mylint"
+    lint.write_text(textwrap.dedent(body).lstrip())
+    lint.chmod(0o755)
+
+
+def test_run_lint_reports_findings_for_the_given_files(tmp_path: Path):
+    ws = _ws(tmp_path)
+    _with_linter(ws)
+    r = format_mod.run_lint(ws, "mylint", ["pkg/a.py"])
+    assert not r.ok and r.error is None
+    assert r.output == "pkg/a.py:1:2: E225 missing whitespace around operator"
+    (ws.repo_dir / "pkg" / "a.py").write_text("x = 1\n")
+    assert format_mod.run_lint(ws, "mylint", ["pkg/a.py"]).ok
+    # {files} placement, and missing paths are skipped
+    assert format_mod.lint_command_for("lint {files} --x", ["a b.py"]) == (
+        "lint 'a b.py' --x"
+    )
+    assert format_mod.run_lint(ws, "mylint", ["gone.py"]).ok
+
+
+def test_run_lint_missing_command_is_an_error_not_findings(tmp_path: Path):
+    ws = _ws(tmp_path)
+    r = format_mod.run_lint(ws, "no-such-linter-xyz", ["pkg/a.py"])
+    assert r.error and "exited 127" in r.error and r.ok
+
+
+def test_run_lint_never_changes_files(tmp_path: Path):
+    """Check-only by contract: a linter that edits (e.g. --fix) is undone."""
+    ws = _ws(tmp_path)
+    r = format_mod.run_lint(ws, "myfmt 1", ["pkg/a.py"])  # rewrites + exits 1
+    assert not r.ok
+    assert (ws.repo_dir / "pkg" / "a.py").read_text() == "x=1\ny=2\n"
+    assert (ws.repo_dir / "pkg" / "b.py").read_text() == "x=1\n"
+    assert _git(ws.repo_dir, "status", "--porcelain") == ""
+
+
+def test_lint_fix_task_carries_findings_and_numpy_caution():
+    task = format_mod.lint_fix_task("a.py:1:1: S311 random", ["a.py"])
+    assert "S311 random" in task and "`a.py`" in task
+    assert "len(a) > 0" in task and "noqa" in task

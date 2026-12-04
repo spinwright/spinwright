@@ -67,6 +67,15 @@ on:
           installs. Formatting of the files spinwright changed is committed;
           other changes are reverted. A failure is logged but doesn't block
           the PR.
+      lint_command:
+        type: string
+        required: false
+        default: ""
+        description: |
+          Check-only linter run on spinwright's changed files (the harness and
+          each candidate patch), e.g. "ruff check --output-format concise".
+          Findings go back to the worker to fix before the candidate is
+          measured, instead of autofixing after acceptance. Blank = skip.
       always_publish:
         type: boolean
         required: false
@@ -228,6 +237,10 @@ jobs:
           mode = "local"
           base_branch = "${{ github.event.repository.default_branch }}"
           branch_prefix = "spinwright/"
+          # Literal TOML strings: commands may contain double quotes. Every
+          # step (extract, run) reads them from this config.
+          format_command = '${{ inputs.format_command }}'
+          lint_command = '${{ inputs.lint_command }}'
 
           [corpus]
           dir = "spinwright"
@@ -342,9 +355,6 @@ jobs:
           fi
           if [ "${{ inputs.always_publish }}" = "true" ]; then
             RUN_ARGS+=(--always-publish)
-          fi
-          if [ -n "${{ inputs.format_command }}" ]; then
-            RUN_ARGS+=(--format-command "${{ inputs.format_command }}")
           fi
           set +e
           spinwright run "${RUN_ARGS[@]}" | tee /tmp/run.out

@@ -105,7 +105,7 @@ spinwright/
 ├── profiling/
 │   ├── cprofile.py        # cProfile wrapper + structured summary
 │   ├── analysis.py        # line_profile / call_graph / sampling_profile (supervisor tools)
-│   ├── brief.py           # orchestrator-computed focus brief
+│   ├── battery.py         # the analysis battery (focus + candidate snapshots)
 │   └── drivers/           # run in the target venv; _sw_common.py shared helpers
 ├── repo/
 │   ├── workspace.py       # workspace create/reuse, git branch, commit identity
@@ -284,7 +284,7 @@ The reference is the **unchanged code**, so stacked patches count together (deci
 
 **What gets reported:**
 - `OptimizationResult.total_improvement` and `reference_label`, set when stacked.
-- `measure_candidate` returns a `vs_unchanged_code` block and the step floor.
+- Candidate snapshots (§7.2) include a `vs_unchanged_code` block and the step floor.
 - The supervisor prompt explains the stacked rule.
 - Commit messages add `; -Y% vs unchanged code`.
 
@@ -320,16 +320,35 @@ Not implemented; baselines are re-measured at loop start and at the start of eve
 
 ### 7.2 One Iteration
 
-1. Run cProfile on the harness (200 iterations) and select the **focus**: the top-cumtime entry whose file is inside the repo, not in the corpus dir, not a `<module>`/`<lambda>`/comprehension/genexpr frame, and not in `explored`. No candidate → stop (`no_remaining_bottlenecks`).
-2. `optimize_once`: measure the current baseline (wall time + Callgrind + peak memory). With a focus, run the **focus analysis** (`brief.analyze_focus`):
-   - **Automatic descent.** Ranking by cumulative time tends to pick thin wrappers. While one *in-repo* callee accounts for ≥ 70% (`DESCEND_SHARE`) of the current function's cumulative time, the focus moves to that callee, up to 6 levels (`MAX_DESCENT`). Example: `to_frame → _prepare_items (88%) → __iter__ → _axis_group_loc_items → _axis_group_iloc_items`, which stops where 89% of the time is one `blocks.sort(...)` line.
-   - **Brief** for the final function: the descent chain, the deep call tree below it (as `call_graph` prints it, ≤ 20 functions / 2,500 chars; falls back to the top 5 callers/callees), hottest lines (top 8), and source (≤ 4,000 chars). It's addressed by cProfile `file:line:func` location and carries the exact `module.Class.method` qualname; ≤ 8,000 chars; omitted on failure.
+1. Run cProfile on the harness (up to 1,000 iterations, cut to a 1.5 s time budget) and select the **focus**: the top-cumtime entry whose file is inside the repo, not in the corpus dir, not a `<module>`/`<lambda>`/comprehension/genexpr frame, and not in `explored`. No candidate → stop (`no_remaining_bottlenecks`).
+2. `optimize_once`: measure the current baseline (wall time + Callgrind + peak memory), then run the **analysis battery** on the focus (`profiling/battery.py`; with no focus, on `run()` itself):
+   - **What the battery is:** three time-budgeted subprocess runs.
+     1. `drivers/battery_driver.py`: **one** cProfile run giving the descent, the deep call tree below the final focus, and a whole-run table of the top 40 functions (calls, self and cumulative ms per `run()` call).
+     2. `analysis.line_profile` on the final focus: hottest 8 lines and source (≤ 3,500 chars).
+     3. `analysis.sampling_profile`: pyinstrument, 1.5 s, ≤ 2,500 chars.
 
-   The final focus replaces the picked one for the rest of the attempt. Then start the **supervisor** conversation with the harness path, baseline numbers, the `FocusHint` and the brief. During the conversation the supervisor can move the focus itself with `refocus(qualname)` (§8.2), e.g. back up the chain to a caller where a batched fix belongs. The prompt says to start from the brief, use the analysis tools only for missing detail, and to check a candidate's gain only with `measure_candidate`, never with the profilers. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. The supervisor prompt asks for a complete first delegation (exact files/functions, the concrete new code or algorithm, edge cases and required fallbacks, and "run `sanity_check` once, don't benchmark"), reserving later delegations for fixing a specific diff problem, and asks for minimal patches that avoid private-attribute coupling and extra code paths. Each `delegate_to_worker(task)` call runs a separate **worker** conversation, whose first message carries the current focus function's source from the focus analysis (noted as possibly stale from the second delegation on) (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, call `sanity_check` once after editing, never time/benchmark/profile, `run_python` only for specific behavior checks; at most `budget.max_worker_turns` rounds, default 20), and returns `{worker_summary, stop_reason, rounds_used, round_limit, diff, delegations_remaining}` (+ a `warning` if the worker hit its round limit) to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
+     About 4 s on static-frame. It replaces the former `brief.analyze_focus`, which needed up to 7 separate call-graph runs for the descent.
+   - **When it runs:** automatically whenever the focus is assigned (here, and on `refocus`) and whenever new code is tested (candidate snapshots, below). The supervisor gets the same picture each time without tool calls.
+   - **Automatic descent.** Ranking by cumulative time tends to pick thin wrappers. While one *in-repo* callee accounts for ≥ 70% (`DESCEND_SHARE`) of the current function's cumulative time, the focus moves to that callee, up to 6 levels (`MAX_DESCENT`). Example: `to_frame → _prepare_items (88%) → __iter__ → _axis_group_loc_items → _axis_group_iloc_items`, which stops where 89% of the time is one `blocks.sort(...)` line.
+   - **Focus battery text** (`format_focus`), in the supervisor's first message: the descent chain (and any stop before an explored function), the deep call tree below the final focus (≤ 20 functions / 2,500 chars), hottest lines, source, and the sampling profile. ≤ 10,000 chars, sampling dropped first; omitted on failure.
+   - **Addressing:** by cProfile `file:line:func` location, carrying the exact `module.Class.method` qualname.
+   - **Candidate snapshots.** After each `delegate_to_worker` whose diff is non-empty and differs from the last snapshotted diff, the orchestrator adds a `candidate` to the delegation result:
+     - its wall-time measurement (`walltime.measure`, the gate's repeats): medians, % vs the threshold, `verify`, peak memory, plus `vs_unchanged_code` and the step floor when stacked (§6.3);
+     - when verify passes, the battery on the new code: rooted at the current focus by qualname (line numbers may have shifted) or at `run()` if it's gone; no descent;
+     - **hot-function changes** against the first battery's table (`format_changes`): the top 8 movers by ms per `run()` call, new functions, and functions gone from the top 40;
+     - capped at 7,000 chars.
+
+     Measurements are recorded on `OptimizationResult.candidate_measures`. This replaced the supervisor's `measure_candidate` tool (2026-12-03). When the last delegation is used, its result adds a `next_step` telling the supervisor to end its turn.
+
+   The final focus replaces the picked one for the rest of the attempt. Then start the **supervisor** conversation with the harness path, baseline numbers, the `FocusHint` and the brief. During the conversation the supervisor can move the focus itself with `refocus(qualname)` (§8.2), e.g. back up the chain to a caller where a batched fix belongs. The prompt says the analysis arrives automatically (focus battery, candidate snapshots), to decide from the snapshots and never estimate a gain with the profilers, to use the profiling tools only for detail the battery lacks, and to end the turn once a candidate clears the gate or further work is unlikely to. The supervisor has read-only tools plus `delegate_to_worker` (§8.2). It analyzes, decides on **one** optimization, and delegates its implementation with self-contained instructions. The supervisor prompt asks for a complete first delegation (exact files/functions, the concrete new code or algorithm, edge cases and required fallbacks, and "run `sanity_check` once, don't benchmark"), reserving later delegations for fixing a specific diff problem, and asks for minimal patches that avoid private-attribute coupling and extra code paths. Each `delegate_to_worker(task)` call runs a separate **worker** conversation, whose first message carries the current focus function's source from the focus analysis (noted as possibly stale from the second delegation on) (worker tool set, worker prompt: pure-Python, don't touch the harness or `verify`, call `sanity_check` once after editing, never time/benchmark/profile, `run_python` only for specific behavior checks; at most `budget.max_worker_turns` rounds, default 20), and returns `{worker_summary, stop_reason, rounds_used, round_limit, diff, delegations_remaining}` (+ a `warning` if the worker hit its round limit, a `candidate` snapshot when the tree changed, and a `next_step` on the last delegation) to the supervisor, with the diff capped at 20,000 chars. The supervisor may delegate fixes or a revert, up to `budget.max_worker_delegations` (default 4) calls per attempt; further calls return an error. It ends its turn with a one-sentence summary (used in the PR).
 3. The orchestrator takes `git diff` vs HEAD. Untracked files are snapshotted before the conversation; new untracked source files (`.py`, `.pyi`, `.pyx`, `.pxd`, not under `__pycache__` or gitignored) created during it are marked intent-to-add so they appear in the diff as new files. Every new path seen during the attempt is tracked, since intent-to-add files no longer list as untracked; ones deleted again are dropped from the index. Other stray files (profiler dumps, build output) are ignored. Empty diff → reject.
 4. Measure the candidate. Verify failure, crash or uncomputable improvement → reject, `git checkout` all tracked changes, and delete the new files.
-5. If the candidate was measured and `verify` passed, the supervisor writes an advisory **patch review** (§7.6) before the gate decision is applied (so `read_source` still sees the patched code).
-6. Gate fails (§6.3: threshold vs the unchanged code, plus the minimum step when stacked) → reject and revert as in step 4. Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
+5. If the candidate was measured and `verify` passed, the supervisor writes a **patch review** (§7.6) before any revert, so `read_source` still sees the patched code.
+6. Reject and revert as in step 4 when either:
+   - the measurement gate fails (§6.3: threshold vs the unchanged code, plus the minimum step when stacked); or
+   - the review says `not_recommended` (`measurement.block_not_recommended`, default true). The reason is `supervisor review: not_recommended — <first sentence of its summary>`.
+
+    Otherwise accept: commit the changed and new paths on the workspace branch as `spinwright: optimize {harness}.py (-{X}% {metric})` and record the SHA.
 
 ### 7.3 Stopping Conditions
 
@@ -358,9 +377,14 @@ Runs after the loop in `spinwright run` only when at least one patch was accepte
 
 Cherry-pick conflicts silently skip that commit. Dropped commits are listed in the PR body.
 
-### 7.6 Supervisor Patch Review (advisory)
+### 7.6 Supervisor Patch Review (part of the gate)
 
-`review.review_patch` runs a supervisor conversation for every candidate that was measured with `verify` passing, whether accepted or below threshold (so `--always-publish` review attempts carry one too). Input: gate outcome, metric and threshold, focus, baseline → candidate median wall time, peak memory and Callgrind instructions (with % deltas), the supervisor's own summary, and the diff (capped at 40,000 chars). Tools: `read_source` and `submit_review`. The supervisor weighs the gain (general across input sizes, or benchmark-tuned?) against added complexity/risk and memory, and submits `verdict` ∈ {`recommend`, `neutral`, `not_recommended`} plus short `performance`, `complexity`, `memory` assessments and a `summary`. It is **advisory**: it never changes acceptance. A review that never calls `submit_review` keeps its final text as the summary with verdict `unknown`; an exception is recorded as verdict `error`. The review is stored on `OptimizationResult.review`, printed by `optimize`/`run`, serialized to `run_summary.json`, and rendered in the PR (§10.2).
+`review.review_patch` runs a supervisor conversation for every candidate that was measured with `verify` passing, whether accepted or below threshold (so `--always-publish` review attempts carry one too). Input: gate outcome, metric and threshold, focus, baseline → candidate median wall time, peak memory and Callgrind instructions (with % deltas), the supervisor's own summary, and the diff (capped at 40,000 chars). Tools: `read_source` and `submit_review`. The supervisor weighs the gain (general across input sizes, or benchmark-tuned?) against added complexity/risk and memory, and submits `verdict` ∈ {`recommend`, `neutral`, `not_recommended`} plus short `performance`, `complexity`, `memory` assessments and a `summary`. **It is part of the gate** for patches that passed the measurement gate (decided 2026-12-03):
+- **Blocks:** `not_recommended` rejects and reverts the patch (`measurement.block_not_recommended`, default true; false makes the review advisory again).
+- **Doesn't block:** `neutral`, `recommend`, `unknown` and `error`.
+- **What the reviewer is told:** its verdict gates. It should reserve `not_recommended` for patches that are incorrect or risky for real callers (behavior or dtype changes, precision loss, edge cases `verify()` doesn't cover) or whose costs clearly outweigh the gain, and use `neutral` for reasonable trade-offs.
+- **Below the threshold:** the review is advisory and says so.
+- **Motivating case:** a −54% stacked reduce patch that `verify()` passed, but whose fast path cast group keys to the frame's shared dtype. That changed label types, and int64 keys above 2**53 merged distinct groups. A review that never calls `submit_review` keeps its final text as the summary with verdict `unknown`; an exception is recorded as verdict `error`. The review is stored on `OptimizationResult.review`, printed by `optimize`/`run`, serialized to `run_summary.json`, and rendered in the PR (§10.2).
 
 ## 8. Tool Surface
 
@@ -381,12 +405,11 @@ Tools are bound per conversation in `tools/registry.py` (review tools in `optimi
 
 `build_worker_tools` builds the full set below. The optimization **worker** gets all of it except `profile_cprofile` (profiling is the supervisor's job). The **supervisor** (`build_supervisor_tools`) gets the read-only `profile_cprofile`, `read_source`, `read_lines`, `git_diff`, the analysis tools below, and `delegate_to_worker(task)` (§7.2); it cannot edit files or run code.
 
-Supervisor-only analysis tools (`profiling/analysis.py`; drivers in `profiling/drivers/`, run in the target venv; output compact: paths shortened to repo-relative / `site-packages`-relative, floats rounded, lists capped; failures return `{error}`):
+Supervisor-only analysis tools, for deep dives the automatic battery (§7.2) doesn't cover (`profiling/analysis.py`; drivers in `profiling/drivers/`, run in the target venv; output compact: paths shortened to repo-relative / `site-packages`-relative, floats rounded, lists capped; failures return `{error}`):
 
 | Tool | Parameters | Purpose |
 |---|---|---|
-| `measure_candidate` | — | The orchestrator's wall-time measurement (`walltime.measure`, same repeats as the gate) of the current working tree vs this attempt's baseline: medians, % improvement vs the threshold (when patches are stacked, also `vs_unchanged_code` and the minimum step, §6.3), `verify` result (+ error), peak memory; a note when the gate is Callgrind. At most `budget.max_candidate_measures` (default 2) per attempt; further calls return an error. Results are recorded on `OptimizationResult.candidate_measures`. Gives the supervisor a cheap, explicit way to decide whether to iterate, instead of improvising with profilers. |
-| `refocus` | `qualname` (dotted name or `file:LINE:func`) | Make that function the attempt's focus and return its full analysis (call tree, hottest lines, source; no automatic descent) in one call. It replaces several separate tool rounds when the work is elsewhere. |
+| `refocus` | `qualname` (dotted name or `file:LINE:func`) | Make that function the attempt's focus and return the analysis battery for it (call tree, hottest lines, source, sampling profile; no automatic descent) in one call. Later candidate snapshots follow the new focus. |
 | `profile_lines` | `qualname` (dotted name or `file:LINE:func`), `iterations?` (50) | line_profiler on one function while `run()` executes: per-line hits, time, % of the function (top 40 lines, source order) |
 | `call_graph` | `qualname?` (same forms; omitted = `run()`), `min_percent?` (0.5) | The deep cProfile call graph as an indented text tree, like gprof2dot: every function reachable through edges ≥ 0.1% whose total is ≥ `min_percent`% of `run()`'s time, up to 50 functions / 6,000 chars. Each line gives % of `run()`'s time through that call edge, calls on it, `[id]` function (short path:line, usable as a `file:LINE:func` location) and self %. A shared function is expanded once, under its largest caller; other edges print `→ [id]`. Ends with the top 8 by self time. The one-level callers/callees JSON (`analysis.call_graph`) remains internal, for the focus descent. |
 | `profile_sampling` | `seconds?` (2; clamped 0.5–10) | pyinstrument wall-time call tree of `run()` (text, ≤ 6,000 chars); low overhead, attributes C time to the calling line |
@@ -436,6 +459,7 @@ allow_pure_conftest_imports = false
 improvement_threshold = 0.20   # vs the unchanged code (§6.3)
 min_step_improvement = 0.05    # each stacked patch's own step
 min_run_seconds = 0.001        # extraction: minimum time per run() call (§5.3)
+block_not_recommended = true   # a not_recommended patch review rejects (§7.6)
 walltime_repeats = 3
 callgrind_path = "valgrind"
 autoscale_min_instructions = 1_000_000_000
@@ -447,9 +471,10 @@ max_wall_clock_minutes = 15    # <= 0 disables
 max_extraction_turns = 100     # per-conversation turn cap (every conversation, any role)
 max_worker_delegations = 4     # delegate_to_worker calls per optimization attempt
 max_worker_turns = 20          # model rounds per delegated worker conversation
-max_candidate_measures = 2     # supervisor measure_candidate calls per attempt
+max_candidate_measures = 2     # deprecated, ignored (candidates are measured after each delegation)
 max_extraction_revisions = 1   # worker revisions after a "revise" harness review
 max_extraction_sizing_rounds = 2  # worker rounds to reach min_run_seconds
+max_lint_rounds = 1               # worker rounds fixing lint_command findings
 
 [models]
 supervisor = ""                # "" ⇒ model, else "anthropic/claude-opus-5-5"
@@ -461,7 +486,8 @@ model = ""                     # shorthand for both roles
 mode = "local"                 # or "github_action"
 base_branch = "main"           # used by github_action mode
 branch_prefix = "spinwright/"  # workspace branch is <prefix>prep
-format_command = ""            # e.g. "ruff format"; run after integration (§10.5)
+format_command = ""            # e.g. "ruff format"; formats candidates and the harness (§10.5)
+lint_command = ""              # check-only, e.g. "ruff check --output-format concise" (§10.5)
 ```
 
 ## 10. PR Format
@@ -501,15 +527,25 @@ The reusable GitHub workflow uses `local` mode and does the push/PR itself (§12
 
 ### 10.5 Formatting (`--format-command`)
 
-Last step on the branch before the PR is built, when there is something to publish (a surviving patch or a review commit): `spinwright run` runs `--format-command` (or `[pr] format_command`).
+`--format-command` (or `[pr] format_command`) runs the repo's formatter at three points:
+1. **In each candidate snapshot (§7.2)**, before measuring. The supervisor sees the formatted code's measurement and `verify()`, plus a `formatted` note, and can delegate a fix if a lint autofix broke something.
+2. **Before the final candidate measurement in `optimize_once`.** So the gate, `verify()` and the review judge exactly the code that will be committed. In both 1 and 2, `format.format_working_tree` formats the uncommitted candidate in place. It keeps changes only to the candidate's changed files, restores everything else, restores the candidate if the command fails, and commits nothing.
+3. **After the loop, in `spinwright run`**, when there is something to publish. This pass mainly covers the extraction harness (committed before the run). It isn't measured, so afterwards the harness's sanity check (`setup → run → verify`) must still pass, or the `spinwright: format (...)` commit is dropped (`format.drop_commit`) and the step reports why.
+
+**Why it moved earlier (2026-12-03):** static-frame PR #1214 shipped a lint autofix that was applied only after acceptance. ruff's `PLC1802` "safe" fix rewrote `if len(fill_ilocs):` as `if fill_ilocs:`, which raises on the NumPy array that the patch's fast path produces. `test_frame_pivot_y1` failed in CI, and the PR's own harness crashes on the formatted code too. Formatting before measuring would have caught it.
 - **Defaults:** the generic choice is `ruff format`, which is the GitHub Action's default. Repos with their own entry point should use it instead (static-frame: `nox -s format`). The CLI and config default is empty: local runs opt in.
 - **Where it runs:** in the workspace repo, with the workspace venv's `bin` first on `PATH` and `VIRTUAL_ENV` set, so project tools installed by `prep` (`requirements`, `extras`) resolve.
 - **How it runs:** through a shell, so steps can be chained (`ruff check --fix --exit-zero && nox -s format`).
-- **What it keeps:** only changes to files spinwright's commits touched since the unchanged code (§6.3): this run's patches *and* the extraction harness, which is committed before the run starts. That is `git diff --name-only <unchanged>..HEAD`. Changes the formatter makes elsewhere are reverted, so an unformatted repo doesn't bloat the PR. The kept changes are committed as `spinwright: format (<command>)`.
+- **What the post-loop pass keeps:** only changes to files spinwright's commits touched since the unchanged code (§6.3): this run's patches *and* the extraction harness, which is committed before the run starts. That is `git diff --name-only <unchanged>..HEAD`. Changes the formatter makes elsewhere are reverted, so an unformatted repo doesn't bloat the PR. The kept changes are committed as `spinwright: format (<command>)`.
 - **Failures:** a non-zero exit, a missing command or a timeout (600 s) reverts any partial changes and is reported in the log and `run_summary.json` (`metadata.format`). It never blocks the PR.
-- **Static-frame:** its stub overrides the default with `format_command: 'ruff check --fix --exit-zero && nox -s format'`.
-  - **Why the lint fix:** `nox -s format` covers only import sorting and `ruff format`. On review PR #1213, static-frame's CI (`nox -s quality`, i.e. a full `ruff check`) then failed on two auto-fixable lint errors: `PLC1802` (`if len(x):`) in the patch and `RUF100` (an unused `noqa`) in the harness. The harness was also outside the step's original scope.
-  - **`--exit-zero`:** lint errors that can't be auto-fixed don't fail the step.
+- **Lint (`[pr] lint_command`, `--lint-command`, Action input `lint_command`; default empty).** A **check-only** linter, e.g. `ruff check --output-format concise`, run on the changed files (appended, or substituted for `{files}`) by `format.run_lint`.
+  - **It never edits:** any file it modifies is restored. A non-zero exit means findings; exit 126/127 or a failure to run is a skip.
+  - **Who fixes findings:** the worker, never an autofix after acceptance.
+    - **Candidates:** each snapshot shows findings under `lint`. Findings left when the supervisor finishes go to a worker lint-fix round (`budget.max_lint_rounds`, default 1, via `format.lint_fix_task`; it warns about `if a:` on arrays and asks for no `noqa`). The result is formatted again and then measured, verified and reviewed. Leftover findings are recorded on `OptimizationResult.lint_output`; they don't block.
+    - **Harness:** at extraction, after sizing and before review, it is formatted and linted, then gets the same fix rounds. A fix that breaks the sanity check is rolled back. The result (`clean` / findings) is recorded in `NOTES.md`.
+  - **Why:** an autofix applied after acceptance shipped the `PLC1802` bug in PR #1214, and some findings (`S311`) can't be autofixed at all. A model fixing them, then measurement, handles both.
+- **Action:** writes `format_command` and `lint_command` into `[pr]` of its generated config, so `extract` and `run` both use them.
+- **Static-frame's stub:** `format_command: 'nox -s format'` (isort + `ruff format`) and `lint_command: 'ruff check --output-format concise'`. That's the lint check its CI `nox -s quality` runs. History: #1213 failed that check on two auto-fixable errors; the autofix workaround then broke #1214.
 
 ## 11. CLI
 
@@ -565,6 +601,7 @@ Target repos copy the stub to `.github/workflows/spinwright.yml` and pin `@ref`;
 | `skip_regression` | `true` | Skip the post-loop suite run (CI suites are slow/flaky). |
 | `always_publish` | `false` | Publish a review PR when nothing is accepted (§10.3). |
 | `format_command` | `"ruff format"` | Formatter run on spinwright's changes before the PR; `""` skips. The workflow installs `ruff==0.17.6`, but a ruff in the workspace venv (from the target's requirements) takes precedence (§10.5). |
+| `lint_command` | `""` | Check-only linter on spinwright's changes; findings go to the worker to fix before measuring (§10.5). |
 | `supervisor_model` | `""` | Supervisor spec (`--supervisor-model`). |
 | `worker_model` | `""` | Worker spec (`--worker-model`). |
 | `model` | `""` | One spec for both roles (`--model`); role inputs take precedence; all blank ⇒ config/defaults. |
@@ -643,7 +680,7 @@ Progress is logged to stderr. Raw profiler and callgrind outputs are written to 
 3. Is `max_patches_proposed = 1` (single-shot) the intended default, or a cost-saving setting from model evaluation? It makes `explored` and multi-patch stacking effectively unused.
 4. Should extraction tokens count against `tokens_per_run`?
 5. Should the wall-time fallback gate use the same 20% threshold as Callgrind, given its noise?
-6. The supervisor's patch and harness reviews are advisory. Once there's data on how often a `not_recommended` verdict matches a maintainer's rejection, should it gate (e.g. a config switch to veto), or trigger a revision round like the harness review?
+6. ~~Should the patch review gate?~~ *Decided 2026-12-03: `not_recommended` blocks acceptance (§7.6).* Open: should it instead trigger a revision round, like the harness review, so a fixable problem gets fixed rather than reverted? The harness review stays advisory.
 7. Should the supervisor be allowed to run several worker delegations in parallel (alternative candidates), measuring each and keeping the best?
 
 ## 17. Milestones
@@ -863,6 +900,30 @@ Prompts live in `optimization/optimize.py` (`_SYSTEM_PROMPT_TEMPLATE` for the su
 
 ### Start here next time
 
+**Static-frame PR #1214 (2026-12-03).**
+- **The run:** `test_pivot_core_b` (the new 19 ms harness), **−83% Callgrind**. CI's unit tests failed in `test_frame_pivot_y1` with "truth value of an array … is ambiguous".
+- **Cause:** the format step's `ruff check --fix` (`PLC1802`) changed `if len(fill_ilocs):` to `if fill_ilocs:` after acceptance. On the patch's batched path, `fill_ilocs` is `np.nonzero(...)[0]`. Reproduced with `~/.env315-sf`: the formatted code fails that test *and* crashes the PR's own harness; the pre-format code passes all 92 pivot tests.
+- **Fix:** formatting now happens before measurement (§10.5).
+- **For the PR itself:** change the line to `if len(fill_ilocs) > 0:`. That passes the tests and `PLC1802`.
+- **Second CI failure (Quality job):** ruff `S311` on the harness's `random.Random(0)`. This can't be auto-fixed. The extraction prompt now prefers `numpy.random.default_rng(seed)` and asks for a lint-clean harness.
+- **Follow-up done:** `lint_command` (check-only; findings go to the worker), §10.5. static-frame's stub uses `nox -s format` plus `ruff check --output-format concise`. A live `run_lint` with static-frame's ruff config reports #1214's `S311` as a one-line finding.
+
+
+**Analysis battery (2026-12-03, user decisions).**
+- **The battery:** a fixed set of analytics now runs automatically whenever the focus is assigned (attempt start after descent, `refocus`) and whenever new code is tested (a `candidate` snapshot after each delegation that changes the tree). It is a call tree, hot lines and a sampling profile, plus timing and memory on candidates. See §7.2.
+- **Tools:** `measure_candidate` is removed (`budget.max_candidate_measures` is deprecated and ignored). The on-demand profiling tools stay for deep dives.
+- **One cProfile run:** the descent now comes from the same single run, instead of up to 7.
+- **Time budgets:** all profiling drivers now cut their iteration counts to a time budget (`_sw_common.budget_iterations`), since harnesses are now ≥1 ms per call.
+- **First live run** (2026-12-03): `spinwright run` on `reduce_to_frame_a1`, 2 patches, from the unchanged code, Opus + Haiku.
+  - **Result:** both accepted, **−82.9%** in total (5,784 → 992 µs), 213k tokens, 205 s. The previous run (with `measure_candidate`) took 369k tokens and 273 s for −67.5%.
+  - **Iteration 1:** the radix-sort patch, −65.1%, `recommend`, **38k tokens**, 3 supervisor rounds, no profiling tool calls.
+  - **Iteration 2:**
+    - The descent stopped before `TypeBlocks.sort`.
+    - Two candidate snapshots (−2.7%, then +49.4% after a fix delegation); −53.7% step, −82.9% vs unchanged.
+    - **Review `not_recommended`:** the fast path cast the key column to the shared dtype, so label types changed and int64 keys above 2**53 could merge groups. `verify()` didn't catch it.
+    - It was accepted only because the review was still advisory. That led to the review gate (§7.6).
+
+
 **Token trim and harness sizing (2026-12-03).**
 - **Trigger:** static-frame PR #1213 (`test_pivot_core_b`, review PR at −18.1% Callgrind; the user plans to merge it). Its supervisor used 487k tokens: after its last `measure_candidate` it spent 4 more rounds reading source with a 40k+ context.
 - **Token trim:** the last `measure_candidate` result now carries a `next_step` telling the supervisor to finish (or delegate one last fix), and the prompt says to end promptly once measurements are used up.
@@ -923,7 +984,7 @@ Live runs on `reduce_to_frame_a1` (2026-12-02, Opus + Haiku):
    - 2 delegations and 2 `measure_candidate` calls. The patch was accepted: Callgrind −51.4%, wall time −60.8%, review `recommend`. 182k tokens (supervisor 146k, worker 36k), 442 s for the loop.
    - **The Open PR push was rejected**: "refusing to allow a GitHub App to create or update workflow … without `workflows` permission". `master` had moved during the run with a change to `.github/workflows/spinwright.yml`, and GitHub compares a new branch with the default branch. The fix is in `optimize.yml`: the Open PR step now rebases the spinwright branch onto the current default branch before pushing, and fails with a clear error on a conflict. Not yet verified in CI; re-run the Action.
 2. **Gather more samples** before tuning further. Everything since 2026-11-30 is based on 1–2 runs per version on 5 static-frame tests. A few runs per test, ideally with the structured logging from next step 1, would separate prompt effects from run-to-run variance.
-3. **Decide whether a `not_recommended` review should gate** (§16 Q6). The reduce `order='F'` patch is the motivating case.
+3. ~~**Decide whether a `not_recommended` review should gate**~~ *Done 2026-12-03: it blocks (§7.6).*
 4. **Then release 1.1.0** ("Before releasing" above).
 
 Scratch state (2026-12-02):

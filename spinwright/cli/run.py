@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ from spinwright.pr import builder as pr_builder
 from spinwright.pr import publish as pr_publish
 from spinwright.repo import format as format_mod
 from spinwright.repo import venv as venv_mod
+from spinwright.tools import process
 
 
 def _load_config(path: str | None) -> cfg_mod.Config:
@@ -190,6 +192,15 @@ def run(
     provider_factory: Callable[[str], tuple[Provider, str]] = factory_mod.make_provider,
 ) -> int:
     cfg = _load_config(args.config)
+    # The loop formats and lints each candidate before measuring it
+    # (optimize_once), so CLI overrides go into the config it receives.
+    overrides = {
+        k: getattr(args, k)
+        for k in ("format_command", "lint_command")
+        if getattr(args, k, None) is not None
+    }
+    if overrides:
+        cfg = dataclasses.replace(cfg, pr=dataclasses.replace(cfg.pr, **overrides))
     ws = cli_extract._resolve_workspace(args.workspace)
     extraction = resolve_extraction(ws.root, args.extraction, corpus_dir=cfg.corpus.dir)
     models = build_roles(
@@ -265,16 +276,28 @@ def run(
     # Last step on the branch: the target repo's own formatter, limited to
     # the files spinwright changed since the unchanged code: this run's
     # patches and the extraction harness (committed before the run started).
-    format_command = (
-        args.format_command
-        if getattr(args, "format_command", None) is not None
-        else cfg.pr.format_command
-    )
+    # Candidates were already formatted before measurement; this pass covers
+    # the extraction harness and anything else. It isn't measured, so the
+    # harness's sanity check must still pass afterwards, or the format commit
+    # is dropped.
+    format_command = cfg.pr.format_command
     fmt: format_mod.FormatResult | None = None
     if do_publish and format_command.strip():
         _progress(f"formatting changed files: {format_command}")
         since = reference_mod.unchanged_commit(ws.repo_dir) or ws.base_sha
         fmt = format_mod.run_format(ws, format_command, since=since)
+        if fmt.commit_sha:
+            ok, err = process.sanity_check(
+                venv_mod.python_executable(ws), extraction, cwd=ws.repo_dir
+            )
+            if not ok:
+                format_mod.drop_commit(ws, fmt.commit_sha)
+                fmt.error = (
+                    "the harness sanity check failed after formatting; format "
+                    f"commit dropped ({(err or '').strip().splitlines()[-1:]})"
+                )
+                fmt.commit_sha = None
+                fmt.formatted_paths = []
         _print_format_summary(fmt)
 
     # PR assembly + publish

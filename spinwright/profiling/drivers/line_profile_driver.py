@@ -2,7 +2,10 @@
 extraction's run(state) N times; emits JSON.
 
 Usage:
-    python line_profile_driver.py <extraction_path> <target> <iterations> <max_lines> [<source_chars>]
+    python line_profile_driver.py <extraction_path> <target> <iterations> <max_lines> [<source_chars> [<budget_seconds>]]
+
+``iterations`` is a maximum: with ``budget_seconds`` > 0 the count is cut to
+what fits in that budget (see ``_sw_common.budget_iterations``).
 
 With ``source_chars`` > 0 the payload also carries the function's source
 (truncated to that many characters).
@@ -25,6 +28,7 @@ def main() -> int:
     extraction_path, qualname = sys.argv[1], sys.argv[2]
     iterations, max_lines = int(sys.argv[3]), int(sys.argv[4])
     source_chars = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+    budget = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
     _sw_common.setup_path()
     try:
         from line_profiler import LineProfiler
@@ -32,6 +36,9 @@ def main() -> int:
         mod = _sw_common.load_extraction(extraction_path)
         func = _sw_common.resolve_function(qualname)
         state = mod.setup()
+        iterations = _sw_common.budget_iterations(
+            mod.run, state, max_iterations=iterations, budget_seconds=budget
+        )
         lp = LineProfiler(func)
         lp.enable_by_count()
         try:

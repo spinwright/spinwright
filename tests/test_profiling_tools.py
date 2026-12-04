@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from spinwright.optimization.optimize import FocusHint
-from spinwright.profiling import analysis, brief
+from spinwright.profiling import analysis, battery
 from spinwright.repo import venv as venv_mod
 from spinwright.tools import registry
 
@@ -317,6 +317,13 @@ def test_sampling_profile_tree_mentions_hot_function(toy):
     assert "slow_sum" in r["tree"]
 
 
+def _analyze(*args, sampling: bool = False, **kwargs):
+    """The focus battery plus its text (sampling off unless asked: ~1.5 s)."""
+    s = battery.snapshot(*args, sampling=sampling, **kwargs)
+    s.text = battery.format_focus(s)
+    return s
+
+
 def _outer_focus(repo: Path) -> FocusHint:
     src = repo / "toypkg" / "__init__.py"
     return FocusHint(
@@ -331,23 +338,23 @@ def test_focus_descends_into_dominant_in_repo_callee(toy):
     """outer spends ~all its time in slow_sum, so the focus moves there; the
     brief carries the chain, slow_sum's call graph, hot lines and source."""
     repo, harness = toy
-    a = brief.analyze_focus(PY, harness, brief.location(_outer_focus(repo)), cwd=repo)
+    a = _analyze(PY, harness, battery.location(_outer_focus(repo)), cwd=repo)
     assert a.focus is not None
     assert a.focus.funcname == "slow_sum"
     assert a.focus.qualname == "toypkg.slow_sum"
-    assert a.focus.explored_key == brief.location(a.focus)
+    assert a.focus.explored_key == battery.location(a.focus)
     assert a.chain[0] == "outer" and a.chain[1].startswith("slow_sum (")
     assert "Focus descended" in a.text and "outer → slow_sum" in a.text
     assert "Hottest lines of slow_sum" in a.text
     assert "total += x * x" in a.text
     assert "```python\ndef slow_sum(xs):" in a.text  # source included
-    assert len(a.text) <= brief.BRIEF_MAX_CHARS + 30
+    assert len(a.text) <= battery.FOCUS_MAX_CHARS + 30
 
 
 def test_focus_no_descent_when_disabled(toy):
     repo, harness = toy
-    a = brief.analyze_focus(
-        PY, harness, brief.location(_outer_focus(repo)), cwd=repo, descend=False
+    a = _analyze(
+        PY, harness, battery.location(_outer_focus(repo)), cwd=repo, descend=False
     )
     assert a.focus.funcname == "outer" and a.chain == ["outer"]
     assert "Focus descended" not in a.text
@@ -361,12 +368,10 @@ def test_focus_descent_stops_before_explored_functions(toy):
     """A later loop iteration must not descend back onto a function an
     earlier iteration already worked on."""
     repo, harness = toy
-    start = brief.location(_outer_focus(repo))
-    first = brief.analyze_focus(PY, harness, start, cwd=repo)
+    start = battery.location(_outer_focus(repo))
+    first = _analyze(PY, harness, start, cwd=repo)
     assert first.focus.funcname == "slow_sum"
-    again = brief.analyze_focus(
-        PY, harness, start, cwd=repo, avoid={first.focus.explored_key}
-    )
+    again = _analyze(PY, harness, start, cwd=repo, avoid={first.focus.explored_key})
     assert again.focus.funcname == "outer" and again.chain == ["outer"]
     assert "descent stopped before slow_sum" in again.text
     assert "earlier iteration" in again.text
@@ -376,7 +381,7 @@ def test_focus_no_descent_without_dominant_in_repo_callee(toy):
     """Acc.compute's time is its own loop plus builtins (list.append), not
     an in-repo callee, so the focus stays; the qualname is exact."""
     repo, harness = toy
-    a = brief.analyze_focus(PY, harness, "toypkg.Acc.compute", cwd=repo)
+    a = _analyze(PY, harness, "toypkg.Acc.compute", cwd=repo)
     assert a.chain == ["Acc.compute"]
     assert a.focus.qualname == "toypkg.Acc.compute"
     assert "acc.append" in a.text
@@ -385,7 +390,9 @@ def test_focus_no_descent_without_dominant_in_repo_callee(toy):
 def test_focus_brief_is_none_when_analysis_fails(toy):
     repo, harness = toy
     focus = FocusHint(funcname="ghost", filename="/nowhere.py", lineno=1)
-    assert brief.build_focus_brief(PY, harness, focus, cwd=repo) is None
+    s = battery.snapshot(PY, harness, battery.location(focus), cwd=repo)
+    assert s.error and s.focus is None
+    assert battery.format_focus(s) is None
 
 
 def test_only_the_supervisor_gets_analysis_tools(toy):
@@ -395,16 +402,15 @@ def test_only_the_supervisor_gets_analysis_tools(toy):
     )
     sup = {
         t.name
-        for t in registry.build_supervisor_tools(
-            delegate=dict, refocus=dict, measure=dict, **kwargs
-        )
+        for t in registry.build_supervisor_tools(delegate=dict, refocus=dict, **kwargs)
     }
     wrk = {t.name for t in registry.build_worker_tools(**kwargs)}
     new = {"profile_lines", "call_graph", "profile_sampling"}
     assert new <= sup
     assert not (new & wrk)
     assert "delegate_to_worker" in sup and "refocus" in sup
-    assert "measure_candidate" in sup and "measure_candidate" not in wrk
+    # Candidates are measured automatically after each delegation.
+    assert "measure_candidate" not in sup and "measure_candidate" not in wrk
     assert "edit_file" not in sup
 
 
@@ -491,7 +497,7 @@ def test_ensure_packages_never_installs_outside_a_venv(monkeypatch):
 
 def test_focus_analysis_carries_source_for_delegations(toy):
     repo, harness = toy
-    a = brief.analyze_focus(PY, harness, "toypkg.slow_sum", cwd=repo)
+    a = _analyze(PY, harness, "toypkg.slow_sum", cwd=repo)
     assert a.source is not None and a.source.startswith("def slow_sum(xs):")
     assert a.source_location == "toypkg/__init__.py:1"
 
@@ -528,17 +534,86 @@ def test_both_roles_get_read_lines(toy):
     assert "read_lines" in sup and "read_lines" in wrk
 
 
-def test_supervisor_prompt_points_to_measure_candidate():
+def test_supervisor_prompt_describes_the_automatic_battery():
     from spinwright.optimization import optimize
 
-    prompt = optimize._build_system_prompt(
-        threshold=0.2,
-        primary_metric="walltime_median",
-        focus_hint=None,
-        tools=[],
-        max_measures=2,
+    prompt = " ".join(
+        optimize._build_system_prompt(
+            threshold=0.2,
+            primary_metric="walltime_median",
+            focus_hint=None,
+            tools=[],
+        ).split()
     )
-    assert "call `measure_candidate` (at most 2 times)" in " ".join(prompt.split())
-    assert "Never use the profilers to estimate a patch's gain" in " ".join(
-        prompt.split()
+    assert "measure_candidate" not in prompt
+    assert "Analysis comes to you automatically" in prompt
+    assert "returns a `candidate` snapshot" in prompt
+    assert "never use the profilers to estimate a patch's gain" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Analysis battery (profiling.battery)
+# ---------------------------------------------------------------------------
+
+
+def test_battery_snapshot_has_tree_stats_lines_and_sampling(deep):
+    """One battery: descent, the tree below the final focus, whole-run stats
+    per run() call, hottest lines with source, and the sampling profile."""
+    repo, harness = deep
+    s = battery.snapshot(PY, harness, "deeppkg.helper", cwd=repo)
+    assert s.error is None and s.focus is not None
+    # helper → leaf_loop dominates (100%), so the focus descends.
+    assert s.focus.funcname == "leaf_loop" and s.chain[0] == "helper"
+    assert s.tree_text.startswith("Call graph from leaf_loop (")
+    shorts = [r["short"] for r in s.stats]
+    assert "leaf_loop" in shorts and "helper" in shorts
+    leaf = next(r for r in s.stats if r["short"] == "leaf_loop")
+    assert leaf["cum_ms"] > 0 and leaf["calls_per_run"] == 4  # 2 per helper call
+    assert s.lines is not None and s.source.startswith("def leaf_loop(n):")
+    assert s.sampling_text and "leaf_loop" in s.sampling_text
+    text = battery.format_focus(s)
+    assert "Sampling profile of run()" in text
+    assert "Hottest lines of leaf_loop" in text
+
+
+def test_battery_from_run_without_descent(deep):
+    repo, harness = deep
+    s = battery.snapshot(PY, harness, "", cwd=repo, descend=False, sampling=False)
+    assert s.focus_is_run and s.lines is None  # run() itself isn't line-profiled
+    assert s.tree_text.startswith("Call graph of run()")
+
+
+def test_profiling_iterations_follow_the_time_budget(deep):
+    """A fixed iteration count would take seconds on a 20 ms harness; the
+    budget cuts it (and never goes below 3)."""
+    repo, harness = deep
+    g = analysis.call_graph(
+        PY, harness, "deeppkg.helper", cwd=repo, iterations=10_000, budget_seconds=0.05
     )
+    assert "error" not in g, g
+    assert 3 <= g["iterations"] < 10_000
+
+
+def _row(key, cum, calls=1.0, pct=10.0):
+    return {
+        "key": key,
+        "short": key,
+        "label": key,
+        "calls_per_run": calls,
+        "self_ms": cum / 2,
+        "cum_ms": cum,
+        "pct": pct,
+    }
+
+
+def test_format_changes_orders_movers_and_marks_new_and_gone():
+    before = [_row("sort", 10.0), _row("take", 4.0), _row("steady", 1.0)]
+    after = [_row("sort", 2.0, calls=2), _row("steady", 1.01), _row("radix", 3.0)]
+    text = battery.format_changes(before, after)
+    lines = text.splitlines()[1:]
+    assert lines[0].startswith("- sort: 10.000 → 2.000 ms/run (-80%)")
+    assert "calls/run 1 → 2" in lines[0]
+    assert any(line.startswith("- take: 4.000 ms/run → gone") for line in lines)
+    assert any(line.startswith("- radix: new, 3.000 ms/run") for line in lines)
+    assert lines[-1].startswith("- steady:")  # smallest move last
+    assert battery.format_changes([], []) is None

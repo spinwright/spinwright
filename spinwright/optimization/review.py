@@ -67,6 +67,7 @@ def review_patch(
     gate_metric: str,
     threshold: float,
     accepted: bool,
+    gating: bool = False,
     focus_label: str | None,
     agent_summary: str,
     venv_python: Path,
@@ -133,7 +134,7 @@ def review_patch(
         conv = run_conversation(
             models.supervisor.provider,
             model=models.supervisor.model_id,
-            system=_PATCH_REVIEW_SYSTEM,
+            system=_patch_review_system(gating=gating),
             initial_user_message=message,
             tools=tools,
             max_turns=max_turns,
@@ -155,9 +156,8 @@ def review_patch(
 
 _PATCH_REVIEW_SYSTEM = """\
 You are Spinwright's senior reviewer. A performance patch to a Python package
-has been written and measured by the orchestrator. Your review is advisory:
-it does not change whether the patch was accepted. It is shown to the human
-maintainer deciding whether to merge.
+has been written and measured by the orchestrator. __ROLE__ It is shown to the
+human maintainer deciding whether to merge.
 
 Judge whether the enhancement is worth it, weighing:
 - Performance: the measured gain (Callgrind instructions are deterministic;
@@ -177,6 +177,24 @@ You may use `read_source` to read surrounding code. Then call
 Be concrete and brief. End your turn after submitting.
 """
 
+_ROLE_ADVISORY = (
+    "Your review is advisory: it does not change whether the patch is accepted."
+)
+_ROLE_GATING = (
+    "Your verdict is part of the gate: a patch that cleared the measurement "
+    "threshold is still rejected if you say `not_recommended`. Use it for "
+    "patches that are incorrect or risky for real callers (behavior or "
+    "dtype changes, precision loss, edge-case bugs that verify() doesn't "
+    "cover) or whose costs clearly outweigh the gain; use `neutral` for "
+    "reasonable trade-offs."
+)
+
+
+def _patch_review_system(*, gating: bool) -> str:
+    return _PATCH_REVIEW_SYSTEM.replace(
+        "__ROLE__", _ROLE_GATING if gating else _ROLE_ADVISORY
+    )
+
 
 def _patch_review_message(
     *,
@@ -192,7 +210,7 @@ def _patch_review_message(
     agent_summary: str,
 ) -> str:
     lines = [
-        f"Gate: {'ACCEPTED' if accepted else 'NOT accepted'} "
+        f"Measurement gate: {'passed' if accepted else 'NOT passed'} "
         f"(metric {gate_metric}, threshold {threshold:.0%} improvement).",
     ]
     if focus_label:

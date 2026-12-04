@@ -4,6 +4,9 @@ and emits a JSON summary.
 Usage:
     python cprofile_driver.py <extraction_path> <iterations> <include_prefix> [<exclude1> ...]
 
+``iterations`` may be ``MAX@BUDGET``: at most MAX calls, cut to what fits in
+BUDGET seconds (``_sw_common.budget_iterations``).
+
 ``include_prefix`` is a positive filter: entries whose source filename does
 NOT start with this string are dropped. Pass an empty string to disable.
 ``exclude`` args are negative substring filters applied to whatever survives
@@ -21,6 +24,7 @@ import pstats
 import sys
 import traceback
 
+import _sw_common
 
 # Make the working directory importable so `from target_pkg import ...` in
 # the extraction resolves the in-repo package (same fix as walltime_driver).
@@ -38,12 +42,16 @@ def _load(path):
 
 def main() -> int:
     extraction_path = sys.argv[1]
-    iterations = int(sys.argv[2])
+    max_iter, _, budget = sys.argv[2].partition("@")
+    iterations = int(max_iter)
     include_prefix = sys.argv[3]  # empty string = no include filter
     excludes = sys.argv[4:]
 
     mod = _load(extraction_path)
     state = mod.setup()
+    iterations = _sw_common.budget_iterations(
+        mod.run, state, max_iterations=iterations, budget_seconds=float(budget or 0)
+    )
 
     profiler = cProfile.Profile()
     profiler.enable()

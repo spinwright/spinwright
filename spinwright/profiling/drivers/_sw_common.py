@@ -155,3 +155,21 @@ def pstats_label(key) -> str:
     if filename == "~":
         return funcname
     return f"{funcname} ({short_path(filename)}:{lineno})"
+
+
+def budget_iterations(
+    run, state, *, max_iterations: int, budget_seconds: float, min_iterations: int = 3
+) -> int:
+    """How many ``run(state)`` calls fit in ``budget_seconds`` (unprofiled),
+    clamped to [min_iterations, max_iterations]. Times one warm-up call, so
+    profiling cost stays bounded now that harnesses take 1-20+ ms per call.
+    A non-positive budget returns ``max_iterations`` (fixed count)."""
+    if budget_seconds <= 0:
+        return max_iterations
+    import time
+
+    t0 = time.perf_counter()
+    run(state)
+    one = max(time.perf_counter() - t0, 1e-7)
+    n = int(budget_seconds / one)
+    return max(min_iterations, min(max_iterations, n))

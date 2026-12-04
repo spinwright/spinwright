@@ -192,13 +192,15 @@ def build_supervisor_tools(
     *,
     delegate: Callable[[dict], Any],
     refocus: Callable[[dict], Any] | None = None,
-    measure: Callable[[dict], Any] | None = None,
     **worker_kwargs: Any,
 ) -> list[ToolDefinition]:
     """Tools for the optimization supervisor: read-only analysis
-    (``profile_cprofile``, ``read_source``, ``git_diff``) plus
-    ``delegate_to_worker``, whose handler (``delegate``) runs a worker
-    conversation. The supervisor cannot edit files or run code itself.
+    (``profile_cprofile``, ``read_source``, ``git_diff`` and the deep-dive
+    profilers; the common analysis arrives automatically, see
+    ``profiling.battery``), ``refocus``, and ``delegate_to_worker``, whose
+    handler (``delegate``) runs a worker conversation and returns a candidate
+    snapshot when the tree changed. The supervisor cannot edit files or run
+    code itself.
     ``worker_kwargs`` are the ``build_worker_tools`` arguments."""
     readonly = [
         t
@@ -210,12 +212,12 @@ def build_supervisor_tools(
             ToolDefinition(
                 name="refocus",
                 description=(
-                    "Make another function the attempt's focus and get its full "
-                    "analysis in one call: call graph (callers/callees), hottest "
-                    "lines, and source. Use it when the real work is elsewhere "
-                    "(e.g. a caller invoking the focus in a loop, or a callee "
-                    "doing most of its work); one refocus replaces several "
-                    "separate read_source / profile_lines / call_graph calls."
+                    "Make another function the attempt's focus and get the "
+                    "analysis battery for it in one call: the call tree below "
+                    "it, its hottest lines and source, and a sampling profile. "
+                    "Use it when the real work is elsewhere (e.g. a caller "
+                    "invoking the focus in a loop, or a callee doing most of "
+                    "its work); later candidate snapshots follow the new focus."
                 ),
                 input_schema={
                     "type": "object",
@@ -237,34 +239,9 @@ def build_supervisor_tools(
         if refocus is not None
         else []
     )
-    measure_tools = (
-        [
-            ToolDefinition(
-                name="measure_candidate",
-                description=(
-                    "Measure the current working tree with the orchestrator's "
-                    "own wall-time measurement (the same as for the final "
-                    "gate decision, minus Callgrind) and compare it with this "
-                    "attempt's baseline: medians, % improvement vs the "
-                    "threshold, verify() result, peak memory. Limited uses; "
-                    "use it to decide whether a delegated patch is good "
-                    "enough or worth another iteration, instead of profiling."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-                handler=measure,
-            )
-        ]
-        if measure is not None
-        else []
-    )
     return [
         *readonly,
         *refocus_tools,
-        *measure_tools,
         *_build_analysis_tools(
             venv_python=worker_kwargs["venv_python"],
             extraction_path=worker_kwargs["extraction_path"],
@@ -274,11 +251,15 @@ def build_supervisor_tools(
             name="delegate_to_worker",
             description=(
                 "Hand a concrete task to the worker model, which can read "
-                "source, profile, edit and write files, run Python snippets, "
-                "and revert changes. Give precise, self-contained "
-                "instructions (which file and function, what to change, how "
-                "to sanity-check). Returns the worker's summary, its stop "
-                "reason, and the resulting working-tree diff."
+                "source, edit and write files, run Python snippets, and "
+                "revert changes. Give precise, self-contained instructions "
+                "(which file and function, what to change, how to "
+                "sanity-check). Returns the worker's summary, its stop "
+                "reason, the resulting working-tree diff, and, when the tree "
+                "changed, a `candidate` snapshot: the orchestrator's "
+                "wall-time measurement vs the baseline, the hot functions "
+                "whose time moved most, and the call tree, hottest lines and "
+                "sampling profile on the new code."
             ),
             input_schema={
                 "type": "object",

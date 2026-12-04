@@ -45,6 +45,11 @@ class MeasurementConfig:
     # on earlier gains).
     improvement_threshold: float = 0.20
     min_step_improvement: float = 0.05
+    # The supervisor's patch review is part of the gate: a candidate that
+    # clears the thresholds is still rejected when the review says
+    # `not_recommended` (e.g. a behavior change verify() didn't catch).
+    # `neutral`, `recommend`, and failed reviews don't block.
+    block_not_recommended: bool = True
     # Extraction sizing: one run() call must take at least this long, so
     # timings aren't dominated by call overhead and patches that help at
     # realistic sizes can show. The worker gets up to
@@ -63,9 +68,14 @@ class BudgetConfig:
     max_extraction_turns: int = 100  # turn cap per conversation (any role)
     max_worker_delegations: int = 4  # delegate_to_worker calls per attempt
     max_worker_turns: int = 20  # model rounds per delegated worker conversation
-    max_candidate_measures: int = 2  # supervisor measure_candidate calls per attempt
+    # Deprecated and ignored: candidates are now measured automatically after
+    # every code-changing delegation (bounded by max_worker_delegations).
+    max_candidate_measures: int = 2
     max_extraction_revisions: int = 1  # worker revisions after supervisor review
     max_extraction_sizing_rounds: int = 2  # worker rounds to reach min_run_seconds
+    max_lint_rounds: int = (
+        1  # worker rounds fixing lint_command findings (per harness / attempt)
+    )
 
 
 DEFAULT_SUPERVISOR_MODEL = "anthropic/claude-opus-5-5"
@@ -102,6 +112,12 @@ class PRConfig:
     # GitHub Action's default) or a repo entry point like "nox -s format".
     # Formatting of files spinwright changed is committed; empty = skip.
     format_command: str = ""
+    # A check-only linter (it must not edit files), e.g.
+    # "ruff check --output-format concise". It runs on the changed files
+    # (appended, or substituted for a `{files}` placeholder); its findings go
+    # back to the worker to fix, so lint is fixed by the model and then
+    # measured, never by autofix after acceptance. Empty = skip.
+    lint_command: str = ""
 
 
 @dataclass(frozen=True)

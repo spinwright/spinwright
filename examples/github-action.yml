@@ -31,7 +31,7 @@
 #     (the second line goes under `with:`; see the commented example there).
 #   - Other reusable-workflow inputs you can add under `with:`:
 #     `skip_regression` (default true), `python_version` (default "3.14"),
-#     `format_command` (default "ruff format"), `ollama_host`,
+#     `format_command` (default "ruff format"), `lint_command`, `ollama_host`,
 #     `spinwright_install_spec`.
 
 name: spinwright
@@ -86,6 +86,9 @@ jobs:
       # (tools come from the workspace venv, e.g. via `requirements`), or ''
       # to skip.
       # format_command: 'nox -s format'
+      # Check-only linter on spinwright's changes; findings go back to the
+      # worker to fix before the candidate is measured. Blank = skip.
+      # lint_command: 'ruff check --output-format concise'
       # Run the full test suite after the loop (slow; off by default in CI).
       # skip_regression: false
       # Only when tracking an unreleased ref (see "Customization" above):

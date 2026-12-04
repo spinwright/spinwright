@@ -10,6 +10,9 @@ from spinwright.profiling import drivers
 _DRIVER = Path(drivers.__file__).parent / "cprofile_driver.py"
 
 
+PROFILE_BUDGET_SECONDS = 1.5
+
+
 @dataclass(frozen=True)
 class ProfileEntry:
     funcname: str
@@ -37,12 +40,15 @@ def profile_cprofile(
     extraction_path: Path,
     *,
     iterations: int = 1000,
+    budget_seconds: float = PROFILE_BUDGET_SECONDS,
     include_prefix: str | None = None,
     exclude_paths: tuple[str, ...] = (),
     cwd: Path | None = None,
     timeout_seconds: float | None = 120.0,
 ) -> CProfileResult:
-    """Profile ``iterations`` calls of the extraction's ``run`` under cProfile.
+    """Profile up to ``iterations`` calls of the extraction's ``run`` under
+    cProfile, cut to what fits in ``budget_seconds`` of unprofiled time
+    (harnesses take 1 ms or more per call; 0 = always ``iterations``).
 
     ``include_prefix`` (when set) is a positive filter: entries whose source
     filename does NOT start with this string are dropped before the result is
@@ -58,7 +64,12 @@ def profile_cprofile(
     payload = run_driver(
         venv_python,
         _DRIVER,
-        [str(extraction_path), str(iterations), include_prefix or "", *exclude_paths],
+        [
+            str(extraction_path),
+            f"{iterations}@{budget_seconds}",
+            include_prefix or "",
+            *exclude_paths,
+        ],
         cwd=effective_cwd,
         timeout_seconds=timeout_seconds,
     )

@@ -203,6 +203,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_run.add_argument(
+        "--lint-command",
+        metavar="CMD",
+        default=None,
+        help=(
+            "Check-only linter run on the changed files, e.g. 'ruff check "
+            "--output-format concise' (overrides [pr] lint_command). Its "
+            "findings go to the worker to fix before the candidate is "
+            "measured; it must not edit files."
+        ),
+    )
+    p_run.add_argument(
         "--runs-dir",
         default="./spinwright-runs",
         help="Directory for per-run artifact subdirectories.",

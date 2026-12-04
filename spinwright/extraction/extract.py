@@ -14,6 +14,7 @@ from spinwright.llm.factory import ModelRoles
 from spinwright.measurement import walltime
 from spinwright.measurement.runner import DriverError
 from spinwright.optimization import review as review_mod
+from spinwright.repo import format as format_mod
 from spinwright.repo import venv as venv_mod
 from spinwright.repo import workspace as workspace_mod
 from spinwright.repo.workspace import Workspace
@@ -196,6 +197,28 @@ def extract(
     if run_seconds is not None:
         emit(f"harness run(): {run_seconds * 1e3:.3f} ms per call")
 
+    # The harness is committed to the target repo, so it should pass the
+    # repo's own format and lint ([pr] format_command / lint_command). Lint
+    # findings go back to the worker (budget.max_lint_rounds); a fix that
+    # breaks the sanity check is rolled back.
+    harness_rel = str(target_path.relative_to(ws.repo_dir.resolve()))
+    lint_left = _format_and_lint(
+        ws,
+        config,
+        harness_rel,
+        target_path=target_path,
+        fix=lambda task: run_conversation(
+            models.worker.provider,
+            model=models.worker.model_id,
+            system=system_prompt,
+            initial_user_message=task,
+            tools=tools,
+            max_turns=max_turns,
+            on_progress=lambda msg: emit(f"  worker: {msg}"),
+        ),
+        emit=emit,
+    )
+
     # Supervisor review (advisory): on "revise", the worker gets up to
     # max_extraction_revisions rounds with the feedback. A revision that
     # breaks the sanity check is rolled back to the last passing harness.
@@ -261,6 +284,8 @@ def extract(
         run_seconds=run_seconds,
         min_run_seconds=min_run,
         sizing_rounds=len(sizing_conversations),
+        lint_command=config.pr.lint_command.strip() or None,
+        lint_left=lint_left,
     )
     paths_to_commit = [target_path, notes_path]
     init_py = target_path.parent / "__init__.py"
@@ -350,6 +375,56 @@ def _sanity_check(ws: Workspace, extraction_path: Path) -> tuple[bool, str | Non
     )
 
 
+def _format_and_lint(
+    ws: Workspace,
+    config: Config,
+    harness_rel: str,
+    *,
+    target_path: Path,
+    fix: Callable[[str], ConversationResult],
+    emit: Callable[[str], None],
+) -> str | None:
+    """Format the (uncommitted) harness, lint it, and give the worker up to
+    ``budget.max_lint_rounds`` rounds to fix findings. Returns the findings
+    still present (None when clean or no linter is configured)."""
+    format_command = config.pr.format_command.strip()
+    lint_command = config.pr.lint_command.strip()
+
+    def _format() -> None:
+        if format_command:
+            fr = format_mod.format_working_tree(ws, format_command, [harness_rel])
+            if fr.error:
+                emit(f"harness formatting skipped: {fr.error.splitlines()[0]}")
+
+    _format()
+    if not lint_command:
+        return None
+    lr = format_mod.run_lint(ws, lint_command, [harness_rel])
+    rounds = 0
+    while not lr.error and not lr.ok:
+        if rounds >= config.budget.max_lint_rounds:
+            emit("harness lint findings remain after the lint-fix round(s)")
+            return lr.output
+        rounds += 1
+        emit(f"worker fixing harness lint findings (round {rounds})…")
+        passing = target_path.read_text()
+        fix(format_mod.lint_fix_task(lr.output, [harness_rel]))
+        ok, err = (
+            _sanity_check(ws, target_path)
+            if target_path.exists()
+            else (False, "harness file deleted")
+        )
+        if not ok:
+            emit(f"lint fix broke the sanity check; keeping the prior harness ({err})")
+            target_path.write_text(passing)
+            return lr.output
+        _format()
+        lr = format_mod.run_lint(ws, lint_command, [harness_rel])
+    if lr.error:
+        emit(f"harness lint skipped: {lr.error.splitlines()[0]}")
+    return None
+
+
 def _time_run(ws: Workspace, extraction_path: Path) -> float | None:
     """Median seconds per run() call (one timeit repeat), or None on failure."""
     try:
@@ -376,6 +451,8 @@ def _write_notes(
     run_seconds: float | None = None,
     min_run_seconds: float | None = None,
     sizing_rounds: int = 0,
+    lint_command: str | None = None,
+    lint_left: str | None = None,
 ) -> None:
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     # Convert the source path to repo-relative so absolute paths (which include
@@ -402,6 +479,16 @@ def _write_notes(
             else ""
         )
         + _timing_notes(run_seconds, min_run_seconds, sizing_rounds)
+        + (
+            f"- Lint (`{lint_command}`): "
+            + (
+                "clean\n"
+                if lint_left is None
+                else "findings remain:\n\n```\n" + lint_left.strip() + "\n```\n\n"
+            )
+            if lint_command
+            else ""
+        )
         + (_review_notes(review, revisions) if review is not None else "")
     )
 
@@ -486,8 +573,12 @@ Rules:
 - run() must do real work — call into the target package's hot code. Do not
   inline a Python-only re-implementation of what the package does.
 - run() must NOT contain assertions or prints.
-- setup() must seed any RNG (random.seed / numpy.random.seed) that the
-  operation depends on. If neither random is used, no seeding is needed.
+- setup() must seed any RNG that the operation depends on. Prefer
+  numpy.random.default_rng(seed) for generated data: the stdlib `random`
+  module is flagged by common linters (e.g. ruff S311) that the target repo's
+  CI may run on the harness. If no randomness is used, no seeding is needed.
+- The harness is committed to the target repo, so keep it lint-clean: no
+  unused imports or `noqa` comments, no bare `if len(x):` on arrays.
 - No network, no subprocess, no filesystem access outside tempfile.
 - Imports of the target package belong at module top-level, not inside the
   functions.
