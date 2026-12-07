@@ -208,3 +208,47 @@ def test_run_cell_records_a_timeout(tmp_path: Path, monkeypatch):
     assert "stage workspace" in out.data["error"]
     assert out.data["elapsed_seconds"] < 3
     assert json.loads((tmp_path / "out" / "cell.json").read_text())["status"] == "error"
+
+
+def _rejected_iteration(diff: str, *, review_verdict: str = "not_recommended"):
+    from types import SimpleNamespace
+
+    from spinwright.optimization.review import PatchReview
+
+    return SimpleNamespace(
+        accepted=False,
+        measurement_passed=True,
+        diff=diff,
+        review=PatchReview(
+            verdict=review_verdict,
+            summary="Breaks boolean keys.",
+            performance="Real 5x.",
+            complexity="Two paths.",
+        ),
+    )
+
+
+def test_judge_sees_the_review_rejection_and_the_patched_tree(tmp_path: Path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "m.py").write_text("x = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=x@x", "-c", "user.name=x", "commit", "-qm", "a")
+    (repo / "m.py").write_text("x = 2\n")
+    diff = _git(repo, "diff") + "\n"
+    _git(repo, "checkout", "m.py")
+
+    it = _rejected_iteration(diff)
+    assert cell_mod._apply_for_judge(repo, it) is True
+    assert (repo / "m.py").read_text() == "x = 2\n"
+    note = cell_mod._outcome_note(it, applied=True)
+    assert "passed the measurement gate" in note
+    assert "Breaks boolean keys." in note and "WITH this patch" in note
+    cell_mod._unapply_for_judge(repo, it)
+    assert (repo / "m.py").read_text() == "x = 1\n"
+
+    # A patch that no longer applies: the judge is told it reads the old code.
+    bad = _rejected_iteration("diff --git a/nope.py b/nope.py\n--- a/nope.py\n")
+    assert cell_mod._apply_for_judge(repo, bad) is False
+    assert "WITHOUT" in cell_mod._outcome_note(bad, applied=False)

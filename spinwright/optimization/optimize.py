@@ -89,6 +89,9 @@ class OptimizationResult:
     # Findings of [pr] lint_command still present in the final candidate
     # (after the worker's lint-fix rounds); None when clean or not configured.
     lint_output: str | None = None
+    # Whether the candidate cleared the measurement gate (before the review
+    # gate); None when no candidate was measured.
+    measurement_passed: bool | None = None
 
 
 def optimize_once(
@@ -725,7 +728,8 @@ def optimize_once(
     # `not_recommended` verdict rejects a patch that passed the measurement
     # gate (measurement.block_not_recommended): verify() only covers the
     # harness's data, and the review can catch behavior changes it misses.
-    patch_review = _review(accepted=reason is None)
+    measurement_passed = reason is None
+    patch_review = _review(accepted=measurement_passed)
     if reason is None and block_on_review and patch_review.verdict == "not_recommended":
         reason = _review_rejection(patch_review)
     if reason is not None:
@@ -754,6 +758,7 @@ def optimize_once(
             extraction_path=extraction_path,
             reverted_paths=revert.reverted_paths,
             review=patch_review,
+            measurement_passed=measurement_passed,
             total_improvement=total_primary,
             reference_label=ref_label,
             lint_output=lint_left,
@@ -792,6 +797,7 @@ def optimize_once(
         candidate_measures=candidate_measures,
         extraction_path=extraction_path,
         review=patch_review,
+        measurement_passed=True,
         total_improvement=total_primary,
         reference_label=ref_label,
         lint_output=lint_left,
@@ -1057,6 +1063,12 @@ Rules for the patch:
   `verify` signatures.
 - Do not weaken or change `verify()`. If the edit makes verify fail, you
   need a different edit, not a different verify.
+- Don't cache results across calls: no memoizing on objects, `id()` or
+  global dicts, and no caches on mutable containers. The harness calls
+  `run()` repeatedly on the same inputs, so a cross-call cache only inflates
+  the measurement; it also risks stale results and unbounded memory, and the
+  reviewer rejects it. Make the computation itself cheaper. (Precomputing
+  once inside a single call is fine.)
 - Keep the patch minimal for the gain. Prefer public or local data access
   over reaching into other objects' private attributes, and avoid adding a
   second code path unless a fallback is needed for correctness. The reviewer
@@ -1086,6 +1098,8 @@ Rules:
 - Pure-Python edits only. No new C extensions, no Cython, no Rust.
 - Do not modify the extraction harness or the test's public API.
 - Do not weaken or change `verify()`.
+- Don't add caches that persist across calls (on objects, `id()` or global
+  dicts), even if asked to speed up repeated calls.
 - Do NOT time, benchmark, or profile your change, and do not try alternative
   variants to compare speed. The orchestrator measures performance after you
   finish; your job is a correct implementation of the task.

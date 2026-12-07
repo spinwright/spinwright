@@ -165,3 +165,28 @@ def test_make_roles_fails_if_worker_key_missing(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with pytest.raises(factory.MissingAPIKeyError, match="OPENROUTER_API_KEY"):
         make_roles("anthropic/claude-x", "openrouter/openai/gpt-5-mini")
+
+
+def test_review_reports_the_measurement_gate_separately_from_acceptance():
+    client = FakeProvider()
+    client.messages.queue(*review_turns("recommend"))
+    review.review_patch(
+        models=ModelRoles.same(client, "claude-test"),
+        diff="diff --git a/x.py b/x.py\n+fast = True\n",
+        baseline_wt=_wt(2e-6, 1000),
+        candidate_wt=_wt(1e-6, 1000),
+        baseline_cg=None,
+        candidate_cg=None,
+        gate_metric="walltime_median",
+        threshold=0.2,
+        accepted=False,
+        focus_label=None,
+        agent_summary="",
+        venv_python=PY,
+        max_turns=4,
+        measurement_passed=True,
+        outcome_note="Outcome: rejected by the pair's reviewer.",
+    )
+    msg = str(client.messages.calls[0]["messages"][0])
+    assert "Measurement gate: passed" in msg
+    assert "Outcome: rejected by the pair's reviewer." in msg

@@ -133,6 +133,7 @@ def run_conversation(
     # a turn is retried with a doubled cap (up to ``max_tokens_ceiling``)
     # instead of ending the conversation.
     cap = max_tokens
+    ceiling_nudged = False
     wrapped_up = False
 
     for turn_no in range(1, max_turns + 1):
@@ -180,6 +181,16 @@ def run_conversation(
             emit(f"output hit the token cap; retrying the turn with max_tokens={cap}")
             continue
 
+        if response.stop_reason == "max_tokens" and not ceiling_nudged:
+            # Truncated even at the ceiling (seen live: glm-5.4 reasoning past
+            # 32k tokens). Re-ask once at the ceiling with a note to keep the
+            # reasoning short; a second truncation ends the conversation.
+            messages.pop()
+            ceiling_nudged = True
+            _append_note(messages[-1], _CEILING_NOTE.format(cap=cap))
+            emit("output hit the token ceiling; retrying once with a brevity note")
+            continue
+
         if response.stop_reason != "tool_use":
             # max_tokens, refusal, pause_turn, etc. — surface and exit.
             break
@@ -212,8 +223,7 @@ def run_conversation(
             if near_turns or near_time:
                 # Inside the last tool result (a string), so providers that
                 # map tool results to role:tool messages keep it.
-                last = tool_results[-1]
-                last["content"] = f"{last['content']}\n\n[orchestrator] {wrap_up_note}"
+                _append_note({"content": tool_results}, wrap_up_note)
                 wrapped_up = True
                 emit("wrap-up note sent")
 
@@ -231,6 +241,32 @@ def run_conversation(
 # ----------------------------------------------------------------------------
 # Internals
 # ----------------------------------------------------------------------------
+
+
+_CEILING_NOTE = (
+    "Your previous reply used its whole output budget ({cap:,} tokens) "
+    "without finishing. Keep your reasoning short this time: reply directly "
+    "with the next tool call or your final answer."
+)
+
+
+def _append_note(message: dict, note: str) -> None:
+    """Append an orchestrator note to the last block of a user message: a
+    tool result's string content or a text block. Inside the block rather
+    than as a new one, so providers that map tool results to role:tool
+    messages keep it."""
+    text = f"\n\n[orchestrator] {note}"
+    content = message["content"]
+    if isinstance(content, str):
+        message["content"] = content + text
+        return
+    last = content[-1]
+    if last.get("type") == "tool_result" and isinstance(last.get("content"), str):
+        last["content"] += text
+    elif last.get("type") == "text":
+        last["text"] += text
+    else:
+        content.append({"type": "text", "text": text.lstrip()})
 
 
 def _noop_progress(_msg: str) -> None:

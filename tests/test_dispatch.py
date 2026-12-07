@@ -320,9 +320,10 @@ def test_max_tokens_retries_the_turn_with_a_larger_cap():
     assert sum(1 for t in result.turns if t.role == "assistant") == 3
 
 
-def test_max_tokens_at_the_ceiling_ends_the_conversation():
+def test_max_tokens_at_the_ceiling_retries_once_with_a_note_then_ends():
     client = FakeClient()
     client.messages.queue(
+        FakeMessage(content=[FakeText(text="hit cap")], stop_reason="max_tokens"),
         FakeMessage(content=[FakeText(text="hit cap")], stop_reason="max_tokens"),
         FakeMessage(content=[FakeText(text="hit cap")], stop_reason="max_tokens"),
     )
@@ -337,7 +338,37 @@ def test_max_tokens_at_the_ceiling_ends_the_conversation():
     )
     assert result.stop_reason == "max_tokens"
     assert result.final_text == "hit cap"
-    assert [c["max_tokens"] for c in client.messages.calls] == [1000, 2000]
+    calls = client.messages.calls
+    assert [c["max_tokens"] for c in calls] == [1000, 2000, 2000]
+    assert "[orchestrator]" not in calls[1]["messages"][-1]["content"][-1]["text"]
+    assert (
+        "Keep your reasoning short" in calls[2]["messages"][-1]["content"][-1]["text"]
+    )
+
+
+def test_ceiling_note_goes_into_the_last_tool_result():
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(
+            content=[FakeToolUse(id="tu_1", name="noop", input={})],
+            stop_reason="tool_use",
+        ),
+        FakeMessage(content=[], stop_reason="max_tokens"),
+        FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
+    )
+    result = run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="x",
+        tools=[_tool("noop", lambda _: "ok")],
+        max_tokens=1000,
+        max_tokens_ceiling=1000,
+    )
+    assert result.stop_reason == "end_turn"
+    last = client.messages.calls[2]["messages"][-1]["content"][-1]
+    assert last["type"] == "tool_result"
+    assert last["content"].startswith("ok\n\n[orchestrator] Your previous reply")
 
 
 def test_tool_use_stop_with_no_tool_blocks_raises():

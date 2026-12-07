@@ -254,6 +254,70 @@ def _iteration_summary(it: OptimizationResult, judge: dict | None) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _outcome_note(it: OptimizationResult, *, applied: bool) -> str:
+    """What happened to the patch, for the judge: the measurement gate is
+    reported separately in the message; this adds the review gate's part
+    and whether ``read_source`` shows the patched code."""
+    parts = []
+    rv = it.review
+    if it.accepted:
+        parts.append("Outcome: accepted (committed).")
+    elif it.measurement_passed and rv is not None and rv.verdict == "not_recommended":
+        parts.append(
+            "Outcome: it passed the measurement gate but the optimizing "
+            "pair's own reviewer rejected it as `not_recommended`. Its "
+            "reasoning is below; it may be right or wrong, so check its "
+            "claims against the code yourself and give your own verdict."
+        )
+        for label, text in (
+            ("summary", rv.summary),
+            ("performance", rv.performance),
+            ("complexity", rv.complexity),
+        ):
+            if text and text.strip():
+                parts.append(f"- pair reviewer {label}: {text.strip()[:1500]}")
+    else:
+        parts.append("Outcome: rejected.")
+    parts.append(
+        "`read_source` shows the code WITH this patch applied."
+        if applied
+        else "The patch was reverted, so `read_source` shows the code WITHOUT "
+        "it; rely on the diff for the change itself."
+    )
+    return "\n".join(parts)
+
+
+def _apply_for_judge(repo: Path, it: OptimizationResult) -> bool:
+    """Re-apply a rejected (reverted) patch to the working tree so the judge
+    reads the patched code; True when the tree now has it."""
+    if it.accepted:
+        return True
+    try:
+        for args in (("--check",), ()):
+            subprocess.run(
+                ["git", "apply", *args, "-"],
+                cwd=repo,
+                input=it.diff,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def _unapply_for_judge(repo: Path, it: OptimizationResult) -> None:
+    subprocess.run(
+        ["git", "apply", "-R", "-"],
+        cwd=repo,
+        input=it.diff,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+
 def judge_iteration(
     it: OptimizationResult,
     judge: ModelRoles,
@@ -262,10 +326,14 @@ def judge_iteration(
     threshold: float,
     max_turns: int,
     max_minutes: float = 0,
+    repo_dir: Path | None = None,
     emit: Callable[[str], None],
 ) -> tuple[dict, ConversationResult | None]:
     """Re-review a measured patch with the judge (advisory framing, so the
-    judge assesses the patch itself rather than a gate decision)."""
+    judge assesses the patch itself rather than a gate decision). With
+    ``repo_dir``, a rejected patch is re-applied for the review and then
+    reverted, so ``read_source`` shows the patched code."""
+    applied = _apply_for_judge(repo_dir, it) if repo_dir is not None else it.accepted
     try:
         rv = review_mod.review_patch(
             models=judge,
@@ -284,10 +352,15 @@ def judge_iteration(
             max_turns=max_turns,
             max_minutes=max_minutes,
             on_progress=lambda m: emit(f"judge: {m}"),
+            measurement_passed=it.measurement_passed,
+            outcome_note=_outcome_note(it, applied=applied),
         )
     except Exception as e:  # judge failures never fail the cell
         msg = f"{type(e).__name__}: {e}"
         return {"verdict": "error", "error": msg[-1000:]}, None
+    finally:
+        if applied and not it.accepted and repo_dir is not None:
+            _unapply_for_judge(repo_dir, it)
     return (
         {
             "verdict": rv.verdict,
@@ -408,6 +481,7 @@ def run_cell(
                     threshold=cfg.measurement.improvement_threshold,
                     max_turns=cfg.budget.max_review_turns,
                     max_minutes=cfg.budget.max_review_minutes,
+                    repo_dir=ws.repo_dir,
                     emit=say,
                 )
                 judge_convs.append(jconv)

@@ -75,6 +75,8 @@ def review_patch(
     max_turns: int,
     max_minutes: float = 0,
     on_progress: Callable[[str], None] | None = None,
+    measurement_passed: bool | None = None,
+    outcome_note: str | None = None,
 ) -> PatchReview:
     """Review a measured patch. ``max_turns`` and ``max_minutes`` (0: no
     time limit) bound the conversation; as either nears, the reviewer is told
@@ -132,9 +134,12 @@ def review_patch(
         candidate_cg=candidate_cg,
         gate_metric=gate_metric,
         threshold=threshold,
-        accepted=accepted,
+        measurement_passed=accepted
+        if measurement_passed is None
+        else measurement_passed,
         focus_label=focus_label,
         agent_summary=agent_summary,
+        outcome_note=outcome_note,
     )
     try:
         conv = run_conversation(
@@ -222,14 +227,17 @@ def _patch_review_message(
     candidate_cg: CallgrindResult | None,
     gate_metric: str,
     threshold: float,
-    accepted: bool,
+    measurement_passed: bool,
     focus_label: str | None,
     agent_summary: str,
+    outcome_note: str | None = None,
 ) -> str:
     lines = [
-        f"Measurement gate: {'passed' if accepted else 'NOT passed'} "
+        f"Measurement gate: {'passed' if measurement_passed else 'NOT passed'} "
         f"(metric {gate_metric}, threshold {threshold:.0%} improvement).",
     ]
+    if outcome_note:
+        lines += ["", outcome_note.strip()]
     if focus_label:
         lines.append(f"Profiled focus: `{focus_label}`")
     lines += ["", "Measurements (per run() call, baseline → candidate):"]
