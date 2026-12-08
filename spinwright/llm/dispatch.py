@@ -80,6 +80,8 @@ def run_conversation(
     wrap_up_note: str = "",
     wrap_up_turns: int = 0,
     wrap_up_seconds: float = 0,
+    require_tool: str | None = None,
+    tool_result_note: Callable[[], str | None] | None = None,
 ) -> ConversationResult:
     """Drive a tool-use conversation to completion.
 
@@ -91,9 +93,20 @@ def run_conversation(
     ``wrap_up_note``, if given, is appended once to the tool results when the
     end is near: at most ``wrap_up_turns`` requests left, or at most
     ``wrap_up_seconds`` before ``deadline``. It tells the model to finish
-    (e.g. submit its verdict) instead of reading more. Tool calls in the model's
-    response are dispatched through their ``handler`` and the results are fed
-    back as a user message.
+    (e.g. submit its verdict) instead of reading more.
+
+    ``require_tool``: if the model ends its turn without ever calling this
+    tool, it is asked once more to call it.
+
+    ``tool_result_note``: called after each round of tool calls; a returned
+    string is appended (as an orchestrator note) to the last tool result.
+    The caller decides when and how often to return one.
+
+    Tool calls in the model's response are dispatched through their
+    ``handler`` and the results are fed back as a user message. A reply cut
+    off at ``max_tokens`` is retried with a doubled cap (then once more at
+    the ceiling with a brevity note); retries don't count against
+    ``max_turns``.
 
     ``provider`` is a ``spinwright.llm.providers.base.Provider`` instance —
     obtain one via ``spinwright.llm.factory.make_provider(model_spec)``. All
@@ -134,9 +147,19 @@ def run_conversation(
     # instead of ending the conversation.
     cap = max_tokens
     ceiling_nudged = False
+    required_nudged = False
     wrapped_up = False
 
-    for turn_no in range(1, max_turns + 1):
+    # ``turn_no`` counts model turns; a retry of a truncated reply re-asks
+    # the same turn and doesn't use one up (a review given 12 turns once lost
+    # its last two to retries and never submitted). Retries per turn are
+    # bounded: the cap doubles to the ceiling, then one nudged retry.
+    turn_no = 0
+    while True:
+        if turn_no >= max_turns:
+            result.stop_reason = "max_turns"
+            break
+        turn_no += 1
         if deadline is not None and time.monotonic() >= deadline:
             result.stop_reason = "deadline"
             emit("time limit reached; ending the conversation")
@@ -170,6 +193,25 @@ def run_conversation(
         )
 
         if response.stop_reason == "end_turn":
+            if (
+                require_tool
+                and not required_nudged
+                and not any(c["name"] == require_tool for c in tool_calls)
+            ):
+                # Ended without the tool whose call is the conversation's
+                # result (e.g. submit_review): ask once more.
+                required_nudged = True
+                note = [
+                    {
+                        "type": "text",
+                        "text": f"[orchestrator] You ended your turn without "
+                        f"calling `{require_tool}`. Call it now.",
+                    }
+                ]
+                messages.append({"role": "user", "content": note})
+                turns.append(TurnRecord(role="user", content=note))
+                emit(f"ended without {require_tool}; asking once more")
+                continue
             break
 
         if response.stop_reason == "max_tokens" and cap < max_tokens_ceiling:
@@ -179,6 +221,7 @@ def run_conversation(
             messages.pop()
             cap = min(cap * 2, max_tokens_ceiling)
             emit(f"output hit the token cap; retrying the turn with max_tokens={cap}")
+            turn_no -= 1
             continue
 
         if response.stop_reason == "max_tokens" and not ceiling_nudged:
@@ -189,6 +232,7 @@ def run_conversation(
             ceiling_nudged = True
             _append_note(messages[-1], _CEILING_NOTE.format(cap=cap))
             emit("output hit the token ceiling; retrying once with a brevity note")
+            turn_no -= 1
             continue
 
         if response.stop_reason != "tool_use":
@@ -213,6 +257,12 @@ def run_conversation(
                 "stop_reason=tool_use but no tool_use blocks in content"
             )
 
+        if tool_result_note is not None:
+            extra = tool_result_note()
+            if extra:
+                _append_note({"content": tool_results}, extra)
+                emit("orchestrator note sent")
+
         if wrap_up_note and not wrapped_up:
             near_turns = wrap_up_turns > 0 and max_turns - turn_no <= wrap_up_turns
             near_time = (
@@ -230,9 +280,6 @@ def run_conversation(
         user_content = tool_results
         messages.append({"role": "user", "content": user_content})
         turns.append(TurnRecord(role="user", content=user_content))
-    else:
-        # Loop exited via max_turns rather than break.
-        result.stop_reason = "max_turns"
 
     result.tool_calls = tool_calls
     return result

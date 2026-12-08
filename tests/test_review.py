@@ -80,10 +80,20 @@ def test_review_prompt_says_whether_the_verdict_gates():
 
 def test_review_patch_without_submit_falls_back_to_text():
     client = FakeProvider()
-    client.messages.queue(text_turn("Looks fine to me."))
+    client.messages.queue(text_turn("Looks fine to me."), text_turn("Still fine."))
     rv = _review(client)
     assert rv.verdict == "unknown"
-    assert rv.summary == "Looks fine to me."
+    assert rv.summary == "Still fine."
+    # Asked once to call submit_review before giving up.
+    assert "without calling `submit_review`" in str(
+        client.messages.calls[1]["messages"]
+    )
+
+
+def test_review_that_forgets_to_submit_is_asked_once_more():
+    client = FakeProvider()
+    client.messages.queue(text_turn("Looks fine."), *review_turns("recommend"))
+    assert _review(client).verdict == "recommend"
 
 
 def test_review_patch_errors_are_recorded_not_raised():

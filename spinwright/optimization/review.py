@@ -154,6 +154,7 @@ def review_patch(
             wrap_up_note=_REVIEW_WRAP_UP,
             wrap_up_turns=2,
             wrap_up_seconds=min(180.0, max_minutes * 60 / 3),
+            require_tool="submit_review",
         )
     except Exception as e:  # noqa: BLE001 — advisory; never fail the attempt
         return PatchReview(verdict="error", error=f"{type(e).__name__}: {e}")

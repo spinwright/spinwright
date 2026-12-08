@@ -520,6 +520,20 @@ def optimize_once(
         focus_hint=focus_hint,
         focus_brief=focus_brief,
     )
+    nudged = False
+
+    def _delegate_nudge() -> str | None:
+        # Once, at half the attempt's time, if nothing was delegated yet.
+        # Seen live: glm-5.4 read and reasoned for the whole 30-minute
+        # attempt and ended without delegating.
+        nonlocal nudged
+        if nudged or deadline is None or worker_conversations:
+            return None
+        if time.monotonic() < deadline - attempt_minutes * 60 / 2:
+            return None
+        nudged = True
+        return _SUPERVISOR_DELEGATE_NUDGE
+
     emit(
         f"running supervisor {models.supervisor.spec} with worker "
         f"{models.worker.spec} (up to {max_turns} turns each, "
@@ -536,6 +550,7 @@ def optimize_once(
         deadline=deadline,
         wrap_up_note=_SUPERVISOR_WRAP_UP,
         wrap_up_seconds=300,
+        tool_result_note=_delegate_nudge,
     )
     emit(
         f"supervisor finished: {conversation.stop_reason} "
@@ -978,6 +993,14 @@ class _NewFileTracker:
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
+
+
+_SUPERVISOR_DELEGATE_NUDGE = (
+    "Half of this attempt's time is gone and nothing has been delegated yet. "
+    "Stop reading: decide on the optimization from what you have and call "
+    "`delegate_to_worker` now. The candidate snapshot it returns will tell "
+    "you more than further reading."
+)
 
 
 _SUPERVISOR_WRAP_UP = (

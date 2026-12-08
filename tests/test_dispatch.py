@@ -509,3 +509,58 @@ def test_wrap_up_note_is_appended_once_near_the_turn_limit():
     assert "submit now" not in last_tool_result(calls[1])  # 3 requests left
     assert last_tool_result(calls[2]).endswith("[orchestrator] submit now")
     assert "submit now" not in last_tool_result(calls[3])  # only once
+
+
+def test_truncation_retries_do_not_use_up_turns():
+    """A review given N turns once lost its last two to cap retries."""
+    client = FakeClient()
+    client.messages.queue(
+        FakeMessage(content=[], stop_reason="max_tokens"),
+        FakeMessage(content=[], stop_reason="max_tokens"),
+        FakeMessage(
+            content=[FakeToolUse(id="tu_1", name="noop", input={})],
+            stop_reason="tool_use",
+        ),
+        FakeMessage(content=[FakeText(text="done")], stop_reason="end_turn"),
+    )
+    result = run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="x",
+        tools=[_tool("noop", lambda _: "ok")],
+        max_turns=2,
+        max_tokens=1000,
+        max_tokens_ceiling=4000,
+    )
+    assert result.stop_reason == "end_turn"
+    assert len(client.messages.calls) == 4
+
+
+def test_tool_result_note_is_appended_when_the_callback_returns_one():
+    client = FakeClient()
+    for i in range(3):
+        client.messages.queue(
+            FakeMessage(
+                content=[FakeToolUse(id=f"tu_{i}", name="noop", input={})],
+                stop_reason="tool_use",
+            )
+        )
+    client.messages.queue(
+        FakeMessage(content=[FakeText(text="ok")], stop_reason="end_turn")
+    )
+    answers = iter([None, "delegate now", None])
+    run_conversation(
+        client,
+        model="claude-test",
+        system="sys",
+        initial_user_message="x",
+        tools=[_tool("noop", lambda _: "ok")],
+        tool_result_note=lambda: next(answers),
+    )
+    last = [
+        c["messages"][-1]["content"][-1]["content"] for c in client.messages.calls[1:]
+    ]
+    assert last[0] == "ok"
+    assert last[1] == "ok\n\n[orchestrator] delegate now"
+    assert last[2] == "ok"
