@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -123,3 +126,84 @@ def discover_verbose(
         stdout_tail="\n".join(proc.stdout.splitlines()[-25:]),
         stderr_tail="\n".join(proc.stderr.splitlines()[-25:]),
     )
+
+
+@dataclass(frozen=True)
+class PackageTime:
+    call_seconds: float
+    package_seconds: float
+
+    @property
+    def share(self) -> float:
+        return self.package_seconds / self.call_seconds if self.call_seconds else 0.0
+
+
+class ProfileError(RuntimeError):
+    pass
+
+
+_PLUGIN_DIR = Path(__file__).parent / "drivers"
+
+
+def profile_package_time(
+    venv_python: Path,
+    repo_dir: Path,
+    nodeids: list[str],
+    *,
+    corpus_dir: Path | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, PackageTime]:
+    """Run ``nodeids`` once under the ``sw_package_time`` pytest plugin, which
+    profiles each test's call phase and measures the time spent in calls into
+    the target package's own code (see ``drivers/_sw_pkgtime.py``).
+
+    Failing tests are still recorded. Raises ``ProfileError`` when pytest
+    produced no records at all (collection failure, plugin load failure)."""
+    if not nodeids:
+        return {}
+    with tempfile.TemporaryDirectory(prefix="sw-pkgtime-") as tmp:
+        out = Path(tmp) / "pkgtime.jsonl"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (str(_PLUGIN_DIR), env.get("PYTHONPATH", "")) if p
+        )
+        env["SPINWRIGHT_PKGTIME_OUT"] = str(out)
+        env["SPINWRIGHT_PKGTIME_REPO"] = str(repo_dir)
+        env["SPINWRIGHT_PKGTIME_CORPUS"] = str(corpus_dir) if corpus_dir else ""
+        cmd = [
+            str(venv_python),
+            "-m",
+            "pytest",
+            "-p",
+            "no:randomly",
+            "-p",
+            "sw_package_time",
+            "--tb=no",
+            "-q",
+            *nodeids,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise ProfileError(f"profile pass timed out after {e.timeout}s") from e
+        records: dict[str, PackageTime] = {}
+        if out.exists():
+            for line in out.read_text().splitlines():
+                rec = json.loads(line)
+                records[rec["nodeid"]] = PackageTime(
+                    call_seconds=float(rec["call_seconds"]),
+                    package_seconds=float(rec["package_seconds"]),
+                )
+    if not records:
+        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-15:])
+        raise ProfileError(
+            f"profile pass recorded no tests (pytest exit {proc.returncode}):\n{tail}"
+        )
+    return records

@@ -217,3 +217,133 @@ def test_candidates_nodeids_prints_eligible_only(tmp_path: Path, capsys):
     assert all("::" in line for line in lines)
     assert any("test_slow_eligible" in line for line in lines)
     assert not any("test_slower_but_ineligible" in line for line in lines)
+
+
+def _commit(ws: Workspace, msg: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "add", "."], check=True, capture_output=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(ws.repo_dir),
+            "-c",
+            "user.email=x@x",
+            "-c",
+            "user.name=x",
+            "commit",
+            "-m",
+            msg,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _add_package_tests(ws: Workspace) -> None:
+    """Two test classes: one spends its time in the package, the other in the
+    test body (building data); plus a slow module-level test."""
+    (ws.repo_dir / "pkg").mkdir()
+    (ws.repo_dir / "pkg" / "__init__.py").write_text(
+        textwrap.dedent("""
+        def burn(n):
+            total = 0
+            for i in range(n):
+                total += i * i
+            return total
+    """).lstrip("\n")
+    )
+    (ws.repo_dir / "tests" / "test_pkg.py").write_text(
+        textwrap.dedent("""
+        from pkg import burn
+
+        class TestHot:
+            def test_hot_a(self):
+                assert burn(400_000) > 0
+
+            def test_hot_b(self):
+                assert burn(300_000) > 0
+
+        class TestCold:
+            def test_cold(self):
+                data = [i * i for i in range(600_000)]
+                assert burn(10) >= 0 and data
+    """).lstrip("\n")
+    )
+    _commit(ws, "pkg")
+
+
+def _cfg(tmp_path: Path, extra: str = "") -> str:
+    p = tmp_path / "spinwright.toml"
+    p.write_text(f"[test_selection]\nslow_threshold_seconds = 0.01\n{extra}")
+    return str(p)
+
+
+def test_grouped_profile_drops_tests_that_spend_little_time_in_the_package(
+    tmp_path: Path, capsys
+):
+    ws = _make_workspace(tmp_path)
+    _add_package_tests(ws)
+    rc = cli_candidates.run(_args(ws, json=True, config=_cfg(tmp_path), seed=3))
+    captured = capsys.readouterr()
+    assert rc == 0
+    payload = json_mod.loads(captured.out)
+    assert payload["strategy"] == "grouped" and payload["seed"] == 3
+    picks = {p["nodeid"].rsplit("::", 1)[1]: p for p in payload["picks"]}
+    assert set(picks) == {"test_hot_a", "test_hot_b"}
+    assert picks["test_hot_a"]["package_share"] > 0.5
+    assert picks["test_hot_a"]["group"] == "tests/test_pkg.py::TestHot"
+    low = [p["nodeid"] for p in payload["low_package_share"]]
+    assert any(n.endswith("::test_cold") for n in low)
+    assert "selection seed: 3" in captured.err
+
+
+def test_grouped_same_seed_same_order_and_skips_extracted(tmp_path: Path, capsys):
+    ws = _make_workspace(tmp_path)
+    _add_package_tests(ws)
+    (ws.repo_dir / "spinwright").mkdir()
+    (ws.repo_dir / "spinwright" / "tests_test_pkg__TestHot__test_hot_a.py").write_text(
+        "def setup(): return {}\n"
+    )
+    cfg = _cfg(tmp_path)
+    outs = []
+    for _ in range(2):
+        cli_candidates.run(
+            _args(ws, nodeids=True, config=cfg, seed=11, no_profile=True)
+        )
+        outs.append(capsys.readouterr().out.split())
+    assert outs[0] == outs[1]
+    assert not any(n.endswith("::test_hot_a") for n in outs[0])
+    assert any(n.endswith("::test_hot_b") for n in outs[0])
+
+
+def test_slowest_strategy_keeps_duration_order(tmp_path: Path, capsys):
+    ws = _make_workspace(tmp_path)
+    _add_package_tests(ws)
+    rc = cli_candidates.run(
+        _args(ws, json=True, config=_cfg(tmp_path), strategy="slowest")
+    )
+    assert rc == 0
+    payload = json_mod.loads(capsys.readouterr().out)
+    secs = [p["duration_seconds"] for p in payload["picks"]]
+    assert secs == sorted(secs, reverse=True) and len(secs) == 3
+    assert payload["seed"] is None
+
+
+def test_profile_failure_falls_back_to_unprofiled_order(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from spinwright.extraction import discovery
+
+    def boom(*a, **k):
+        raise discovery.ProfileError("plugin failed")
+
+    monkeypatch.setattr(discovery, "profile_package_time", boom)
+    ws = _make_workspace(tmp_path)
+    _add_package_tests(ws)
+    rc = cli_candidates.run(_args(ws, nodeids=True, config=_cfg(tmp_path), seed=1))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert len(captured.out.split()) == 3
+    assert "plugin failed" in captured.err

@@ -27,8 +27,33 @@ class CorpusConfig:
 @dataclass(frozen=True)
 class TestSelectionConfig:
     slow_threshold_seconds: float = 0.001
-    top_k_candidates: int = 5
+    # "grouped": group slow tests by class/module, keep the top groups by
+    # total time, profile a shortlist for time spent in the package, then
+    # pick at random (seeded). "slowest": eligible tests, slowest first.
+    strategy: str = "grouped"
+    group_by: str = "class"  # "class" | "module"
+    top_k_groups: int = 8
+    profile: bool = True
+    profile_max_tests: int = 200
+    # Drop tests that spend less than this share of their time in calls into
+    # the target package (test-side data building, I/O, sleeps).
+    min_package_share: float = 0.3
+    # Skip tests that already have a harness in the corpus dir.
+    skip_extracted: bool = True
+    top_k_candidates: int = 5  # deprecated, ignored
     explicit_nodeid: str = ""
+
+    def __post_init__(self) -> None:
+        if self.strategy not in ("grouped", "slowest"):
+            raise ValueError(
+                f"test_selection.strategy must be 'grouped' or 'slowest', "
+                f"got {self.strategy!r}"
+            )
+        if self.group_by not in ("class", "module"):
+            raise ValueError(
+                f"test_selection.group_by must be 'class' or 'module', "
+                f"got {self.group_by!r}"
+            )
 
 
 @dataclass(frozen=True)

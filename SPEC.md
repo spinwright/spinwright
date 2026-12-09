@@ -46,7 +46,8 @@ Spinwright is a set of CLI commands sharing a *workspace* (a directory holding a
                                      + pytest). Create branch spinwright/prep.
 2. spinwright candidates <ws>        Run the suite once with --durations=0,
                                      keep tests ≥ slow threshold, AST eligibility
-                                     filter, list slowest first. (No LLM.)
+                                     filter, group by class, profile the top
+                                     groups for package time, random order. (No LLM.)
 3. spinwright extract <ws> --test N  Worker writes <corpus_dir>/<sanitized_id>.py
                                      (setup/run/verify). Orchestrator sanity-runs
                                      it; supervisor reviews it (worker revises if
@@ -178,9 +179,17 @@ Spinwright is implemented in **Python 3.11+** (CI tests 3.11–3.14). The load-b
    (`--test-path` values are passed as positional pytest arguments to scope discovery). One invocation both enumerates and times every test that ran. Tests that fail to collect or are skipped don't appear; they can still be targeted explicitly with `extract --test`.
 2. Keep call-phase durations ≥ `test_selection.slow_threshold_seconds` (default **0.001 s**; the GitHub Action sets 0.05).
 3. Drop tests whose file doesn't exist, then apply the AST eligibility check (§5.2).
-4. Print the eligible tests **slowest first** (human table, `--json`, or `--nodeids`; `--limit` default 50). There is no LLM ranking.
+4. Order the eligible tests by `test_selection.strategy` (`--strategy`):
+   - **`grouped` (default).** The slowest single tests are often slow for reasons unrelated to library performance (building test data, I/O, sleeps), and always picking them re-targets the same few tests. Instead:
+     1. Skip tests that already have a harness in the corpus (`skip_extracted`, default true).
+     2. Group the rest by test class (`group_by = "class"`; module-level tests by file) or by module (`"module"`). A group's score is its total slow-test time, so it marks a slow *area*, not one outlier. Keep the top `top_k_groups` (8).
+     3. Shortlist up to `profile_max_tests` (200) tests from those groups, round-robin, slowest first within each group.
+     4. **Profile pass** (`profile`, default true; `--no-profile`). Run the shortlist once under a spinwright pytest plugin (`extraction/drivers/sw_package_time.py`, loaded with `-p`, stdlib + pytest only) that wraps each test's call phase in `cProfile`. A test's *package time* is the cumulative time of calls into package code made from outside it, so C and third-party code the package calls counts too. The profiler's timer is process CPU time and the share divides by wall time, so time blocked on I/O, sleeps or worker processes counts against a test. Package code is a `.py` file under the repo that is not in site-packages, a test file (`test_*.py`, `*_test.py`, `conftest.py`, or under a `test`/`tests`/`testing` dir) or the corpus. Drop tests whose package share is below `min_package_share` (0.3). If none pass, the filter is ignored; if the pass fails, the shortlist is ordered without profile data (a warning, never an abort).
+     5. **Random order:** pick a group uniformly among those with tests left, then a test within it weighted by package time (duration when unprofiled); repeat. The seed is printed to stderr and in `--json`; `--seed N` reproduces an order.
+   - **`slowest`:** eligible tests, slowest first (the original behavior).
+5. Print (human table, `--json`, or `--nodeids`; `--limit` default 50). The human table shows the top groups, the ordered picks with package share, and what was dropped. There is no LLM ranking.
 
-Callers pick the test: the GitHub Action takes the first nodeid (`| head -1`). Spinwright does not iterate over multiple candidates within one run.
+Callers pick the test: the GitHub Action takes the first nodeid (`| head -1`), so with `grouped` each auto run lands on a different slow area. Spinwright does not iterate over multiple candidates within one run.
 
 ### 5.2 Eligibility (AST-only)
 
@@ -451,7 +460,14 @@ dir = "spinwright"             # repo-relative harness directory
 
 [test_selection]
 slow_threshold_seconds = 0.001
-top_k_candidates = 5           # unused
+strategy = "grouped"           # or "slowest" (§5.1)
+group_by = "class"             # or "module"
+top_k_groups = 8
+profile = true                 # package-time profile pass over the shortlist
+profile_max_tests = 200
+min_package_share = 0.3
+skip_extracted = true          # skip tests already in the corpus
+top_k_candidates = 5           # deprecated, ignored
 explicit_nodeid = ""           # unused
 
 [eligibility]
@@ -559,7 +575,8 @@ The reusable GitHub workflow uses `local` mode and does the push/PR itself (§12
 spinwright <command> ...
 
 spinwright prep <repo> [-w PATH] [--ref REF] [--extras A,B] [-r FILE]... [--config F]
-spinwright candidates <ws> [--test-path P]... [--json | --nodeids] [--limit 50] [--config F]
+spinwright candidates <ws> [--test-path P]... [--json | --nodeids] [--limit 50]
+                      [--strategy grouped|slowest] [--group-by class|module] [--seed N] [--no-profile] [--config F]
 spinwright extract <ws> --test NODEID [MODEL FLAGS] [--config F]
 spinwright measure <ws> --extraction NAME [--repeats K] [--json] [--config F]
 spinwright optimize <ws> --extraction NAME [--no-focus] [MODEL FLAGS] [--config F]
@@ -706,7 +723,7 @@ Progress is logged to stderr. Raw profiler and callgrind outputs are written to 
 Designed at the outset but not built. Retained as direction, not commitment.
 
 - **Depth-first descent.** Use `line_profiler` on the focus function; if the hottest line calls into the target package, descend (push a focus stack); if plain Python, propose a patch; else pop. *The analysis pieces now exist as supervisor tools (`profile_lines`, `call_graph`, `profile_sampling`, §8.2), so the supervisor can descend on its own; an orchestrator-driven focus stack is still not built.* Still deferred: a Callgrind call-graph tool (`profile_callgrind_graph`) for deterministic, C-inclusive costs on Linux, and allocation hotspots (tracemalloc top sites).
-- **LLM candidate ranking.** Pass eligible tests (name, docstring, source) to the LLM to rank likely-hot candidates; iterate through the top K (`test_selection.top_k_candidates`) until one yields an accepted patch.
+- **LLM candidate ranking.** *The non-LLM part is built: grouped selection with a package-time profile pass (§5.1).* Pass eligible tests (name, docstring, source) to the LLM to rank likely-hot candidates; iterate through the top K (`test_selection.top_k_candidates`) until one yields an accepted patch.
 - **LLM eligibility pass.** Second-pass check for issues AST can't judge (randomness in helpers, borderline setUp methods); also extend AST rules to follow helpers and cover `pathlib`/`os`/`shutil` I/O.
 - **Extraction reuse.** Skip re-extraction when `<sanitized_id>.py` exists and the recorded source SHA (per test file, not repo HEAD) matches.
 - **Baseline caching.** `{corpus_dir}/.spinwright/baselines.json` keyed by `(extraction_blob_sha, target_source_sha)`.

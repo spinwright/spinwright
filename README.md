@@ -67,7 +67,7 @@ prep ──► candidates ──► extract ──► measure
 | Command | What it does | LLM? |
 |---|---|---|
 | `prep` | Clone target repo, build a venv, install it | no |
-| `candidates` | Run `pytest --durations=0`, AST-filter for eligible slow tests | no |
+| `candidates` | Run `pytest --durations=0`, AST-filter for eligible slow tests, group + profile + random pick | no |
 | `extract` | Worker rewrites one test as `setup()/run(state)/verify(state)`; supervisor reviews it | yes |
 | `measure` | Wall-clock (timeit autorange), peak memory, + Callgrind on Linux | no |
 | `optimize` | One round: supervisor analyzes → worker patches → measure → accept-or-revert → supervisor reviews | yes |
@@ -110,8 +110,19 @@ spinwright candidates <workspace> --json                       # machine-readabl
 spinwright candidates <workspace> --nodeids                    # one nodeid/line
 ```
 
+By default (`strategy = "grouped"`) candidates don't simply come out slowest
+first. Slow tests are grouped by test class (or module with `--group-by module`),
+the groups with the most total slow-test time are kept, and a shortlist from
+them is profiled once to measure how much of each test's time is spent inside
+the target package; tests that are mostly test-side work (building data, I/O,
+sleeps) are dropped. The rest are listed in a seeded random order: a group
+chosen uniformly, then a test within it weighted by package time. Tests that
+already have a harness in the corpus are skipped. The seed is printed;
+`--seed N` reproduces an order, `--no-profile` skips the profile pass, and
+`--strategy slowest` restores the plain slowest-first list. See SPEC §5.1.
+
 `--nodeids` is pipe-friendly: `spinwright candidates <ws> --nodeids | head -1`
-gives you the slowest eligible nodeid in one line.
+gives you the pick in one line.
 
 ### `extract` — LLM-driven test extraction
 
@@ -302,6 +313,13 @@ dir = "spinwright"           # where extracted harnesses live in the target repo
 
 [test_selection]
 slow_threshold_seconds = 0.001
+strategy = "grouped"         # or "slowest"
+group_by = "class"           # or "module"
+top_k_groups = 8
+profile = true               # package-time profile pass over the shortlist
+profile_max_tests = 200
+min_package_share = 0.3
+skip_extracted = true
 
 [measurement]
 improvement_threshold = 0.20   # vs the unchanged code
@@ -401,7 +419,7 @@ tab). Useful inputs:
 
 | Input | Default | Effect |
 |---|---|---|
-| `test` | blank | Specific pytest nodeid; blank ⇒ auto-pick slowest eligible |
+| `test` | blank | Specific pytest nodeid; blank ⇒ auto-pick (grouped, profiled, random; SPEC §5.1) |
 | `test_path` | blank | Repo-relative subtree; scopes BOTH auto-select AND the regression check |
 | `requirements` | blank | Repo-relative path to a requirements file, forwarded to `prep -r` |
 | `extras` | blank | Comma-separated `[project.optional-dependencies]` extras |

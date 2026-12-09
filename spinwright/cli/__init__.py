@@ -55,9 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Discover slow + eligible tests in a workspace.",
         description=(
             "Run pytest with --durations=0 in the workspace's venv, then run "
-            "AST eligibility on each slow test. Prints the candidate list so "
-            "you can pick a test to feed into `spinwright extract --test`. "
-            "Does not write or modify anything."
+            "AST eligibility on each slow test. By default the eligible tests "
+            "are grouped by class, the slowest groups' tests are profiled for "
+            "time spent in the package, and the survivors are listed in a "
+            "seeded random order; the first is the pick to feed into "
+            "`spinwright extract --test`. Does not write or modify anything."
         ),
     )
     p_candidates.add_argument(
@@ -82,8 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--nodeids",
         action="store_true",
         help=(
-            "Print eligible nodeids only, one per line, sorted by duration "
-            "desc. Pipes cleanly into other tools."
+            "Print eligible nodeids only, one per line, in pick order (the "
+            "first is the pick). Pipes cleanly into `head -1`."
         ),
     )
     p_candidates.add_argument(
@@ -91,6 +93,33 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=50,
         help="Max entries per section in human output (default: 50).",
+    )
+    p_candidates.add_argument(
+        "--strategy",
+        choices=("grouped", "slowest"),
+        default=None,
+        help=(
+            "grouped (default): group slow tests by class/module, keep the top "
+            "groups, profile them for time spent in the package, and order the "
+            "survivors at random (seeded). slowest: eligible tests, slowest first."
+        ),
+    )
+    p_candidates.add_argument(
+        "--group-by",
+        choices=("class", "module"),
+        default=None,
+        help="Grouping for the grouped strategy (default: test_selection.group_by).",
+    )
+    p_candidates.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed for the grouped strategy's random order (default: fresh, printed).",
+    )
+    p_candidates.add_argument(
+        "--no-profile",
+        action="store_true",
+        help="Skip the package-time profile pass (grouped strategy).",
     )
     p_candidates.add_argument("--config", default=None, help="Path to spinwright.toml.")
 

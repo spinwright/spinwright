@@ -23,7 +23,7 @@ on:
         type: string
         required: false
         default: ""
-        description: "Pytest nodeid to optimize. If blank, auto-select."
+        description: "Pytest nodeid to optimize. If blank, auto-select (grouped by class, profiled for package time, random pick; seed in the log)."
       test_path:
         type: string
         required: false
