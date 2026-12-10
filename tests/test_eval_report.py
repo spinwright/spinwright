@@ -24,6 +24,8 @@ def cell(
     tokens: int = 1_000_000,
     error_kind: str | None = None,
     suite_hash: str = "h1",
+    case_hash: str | None = None,
+    suite_name: str = "toy-1",
 ) -> dict:
     it = {
         "improvement_pct": gain,
@@ -35,7 +37,12 @@ def cell(
         "supervisor_rounds": 5,
     }
     d = {
-        "suite": {"name": "toy-1", "hash": suite_hash, "commit": "a" * 40},
+        "suite": {
+            "name": suite_name,
+            "hash": suite_hash,
+            "commit": "a" * 40,
+            **({"case_hash": case_hash} if case_hash else {}),
+        },
         "cell": {
             "id": f"{case}--{pair}--r{repeat}",
             "case": case,
@@ -121,10 +128,31 @@ def test_report_tables_and_csv():
 
 def test_report_refuses_mixed_suite_versions():
     cells = [cell("glm", "a"), cell("glm", "a", 2, suite_hash="h2")]
-    with pytest.raises(report_mod.ReportError, match="different suite versions"):
+    with pytest.raises(report_mod.ReportError, match="different versions of a case"):
         report_mod.report(cells)
     md, _ = report_mod.report(cells, allow_mixed=True)
     assert "(h1)" in md and "(h2)" in md
+
+
+def test_report_refuses_mixed_suites():
+    cells = [cell("glm", "a"), cell("glm", "b", suite_name="other-1")]
+    with pytest.raises(report_mod.ReportError, match="different suites"):
+        report_mod.report(cells)
+
+
+def test_report_accepts_an_accumulating_suite_with_unchanged_cases():
+    # Case "a" ran before case "b" was appended (suite hash h1 -> h2), but its
+    # own version is unchanged, so the results are comparable.
+    cells = [
+        cell("glm", "a", case_hash="ca"),
+        cell("glm", "a", 2, suite_hash="h2", case_hash="ca"),
+        cell("glm", "b", suite_hash="h2", case_hash="cb"),
+    ]
+    md, _ = report_mod.report(cells)
+    assert "| glm" in md
+    cells.append(cell("glm", "a", 3, suite_hash="h3", case_hash="ca2"))
+    with pytest.raises(report_mod.ReportError, match="a: ca, ca2"):
+        report_mod.report(cells)
 
 
 def test_cost_needs_prices_for_both_roles():

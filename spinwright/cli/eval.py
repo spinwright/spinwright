@@ -72,10 +72,28 @@ def add_parser(sub) -> None:
     rp.add_argument("--out", help="Write report.md and cells.csv here.")
     rp.add_argument("--allow-mixed", action="store_true")
 
-    fz = esub.add_parser("freeze", help="Freeze a new suite from a workspace.")
+    fz = esub.add_parser(
+        "freeze",
+        help="Freeze a new suite from a workspace, or --add cases to one.",
+    )
     fz.add_argument("workspace")
-    fz.add_argument("--suite", required=True, help="New (empty) suite directory.")
-    fz.add_argument("--name", required=True)
+    fz.add_argument(
+        "--suite",
+        required=True,
+        help="New (empty) suite directory, or an existing one with --add.",
+    )
+    fz.add_argument(
+        "--add",
+        action="store_true",
+        help=(
+            "Append the cases to an existing accumulating suite; each pins the "
+            "workspace's unchanged commit when it differs from the suite's."
+        ),
+    )
+    fz.add_argument(
+        "--note", default="", help="With --add: a comment above each new case."
+    )
+    fz.add_argument("--name", help="Suite name (required for a new suite).")
     fz.add_argument("--case", action="append", required=True, help="Test nodeid.")
     fz.add_argument("--repo", help="Public clone URL (default: origin).")
     fz.add_argument("--python", default="")
@@ -220,6 +238,18 @@ def _report(args) -> int:
 def _freeze(args) -> int:
     from spinwright.evals import freeze as freeze_mod
 
+    if args.add:
+        ids = freeze_mod.add_cases(
+            Path(args.workspace).expanduser().resolve(),
+            Path(args.suite).expanduser().resolve(),
+            nodeids=args.case,
+            note=args.note,
+            emit=lambda m: print(m, file=sys.stderr),
+        )
+        print("\n".join(ids))
+        return 0
+    if not args.name:
+        raise SuiteError("--name is required for a new suite")
     config_toml = Path(args.config_file).read_text() if args.config_file else ""
     path = freeze_mod.freeze(
         Path(args.workspace).expanduser().resolve(),

@@ -119,7 +119,12 @@ def test_run_cell_scores_with_the_judge(tmp_path: Path):
     d = json.loads((tmp_path / "out" / "cell.json").read_text())
     assert d == out.data
     assert d["status"] == "ok", d.get("error")
-    assert d["suite"] == {"name": "toy-1", "hash": suite.hash, "commit": suite.commit}
+    assert d["suite"] == {
+        "name": "toy-1",
+        "hash": suite.hash,
+        "commit": suite.commit,
+        "case_hash": suite.case("sum").hash,
+    }
     assert set(specs) == {"ollama/glm-5.4", "anthropic/claude-opus-5-5"}
     assert d["accepted"] == 1 and d["success"] is True
     assert d["regression"]["passed"] is True
@@ -252,3 +257,82 @@ def test_judge_sees_the_review_rejection_and_the_patched_tree(tmp_path: Path):
     bad = _rejected_iteration("diff --git a/nope.py b/nope.py\n--- a/nope.py\n")
     assert cell_mod._apply_for_judge(repo, bad) is False
     assert "WITHOUT" in cell_mod._outcome_note(bad, applied=False)
+
+
+def test_freeze_add_appends_a_case_pinned_to_its_own_commit(tmp_path: Path):
+    from spinwright.evals import freeze as freeze_mod
+    from spinwright.evals.suite import SuiteError
+    from spinwright.repo import workspace as workspace_mod
+
+    root, suite_dir = _toy_suite(tmp_path)
+    ws = workspace_mod.reuse(root)
+    repo = ws.repo_dir
+    # The target moves on, then a run extracts a harness (a spinwright commit).
+    (repo / "tests" / "test_more.py").write_text(
+        "from target_pkg import sum_squares\n\n"
+        "def test_more():\n    assert sum_squares(4) == 14\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=x@x", "-c", "user.name=x", "commit", "-m", "more")
+    find_commit = _git(repo, "rev-parse", "HEAD")
+    corpus = repo / "spinwright"
+    corpus.mkdir(exist_ok=True)
+    stem = "tests_test_more__test_more"
+    (corpus / f"{stem}.py").write_text(textwrap.dedent(_EXTRACTION).lstrip("\n"))
+    (corpus / f"{stem}.NOTES.md").write_text("notes\n")
+    workspace_mod.commit(
+        ws, [corpus / f"{stem}.py", corpus / f"{stem}.NOTES.md"], "spinwright: extract"
+    )
+    before = suite_mod.load(suite_dir)
+
+    ids = freeze_mod.add_cases(
+        root,
+        suite_dir,
+        nodeids=["tests/test_more.py::test_more"],
+        min_run_seconds=0.0,
+        note="found in PR #1",
+    )
+    assert ids == ["more"]
+    after = suite_mod.load(suite_dir)
+    new = after.case("more")
+    assert new.commit == find_commit and after.commit_for(new) == find_commit
+    assert after.commit_for(after.case("sum")) == before.commit
+    # The old case's version is unchanged, so its results stay comparable.
+    assert after.case("sum").hash == before.case("sum").hash
+    assert after.hash != before.hash
+    assert "# found in PR #1" in (suite_dir / "suite.toml").read_text()
+    assert (suite_dir / "harnesses" / f"{stem}.NOTES.md").exists()
+
+    # Adding the same test at the same commit is refused, and nothing changes.
+    text = (suite_dir / "suite.toml").read_text()
+    with pytest.raises(SuiteError, match="already has"):
+        freeze_mod.add_cases(root, suite_dir, nodeids=["tests/test_more.py::test_more"])
+    assert (suite_dir / "suite.toml").read_text() == text
+
+
+def test_freeze_add_restores_the_suite_on_failure(tmp_path: Path):
+    from spinwright.evals import freeze as freeze_mod
+    from spinwright.evals.suite import SuiteError
+    from spinwright.repo import workspace as workspace_mod
+
+    root, suite_dir = _toy_suite(tmp_path)
+    ws = workspace_mod.reuse(root)
+    repo = ws.repo_dir
+    # Same test and commit as the existing case: refused up front.
+    with pytest.raises(SuiteError, match="already has"):
+        freeze_mod.add_cases(root, suite_dir, nodeids=["tests/test_toy.py::test_sum"])
+    # At a newer commit it is a new case, but this harness fails its check.
+    (repo / "README").write_text("moved on\n")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=x@x", "-c", "user.name=x", "commit", "-m", "next")
+    corpus = repo / "spinwright"
+    corpus.mkdir(exist_ok=True)
+    bad = corpus / "tests_test_toy__test_sum.py"
+    bad.write_text("def setup():\n    raise RuntimeError('boom')\n")
+    workspace_mod.commit(ws, [bad], "spinwright: extract")
+    text = (suite_dir / "suite.toml").read_text()
+    files = sorted((suite_dir / "harnesses").iterdir())
+    with pytest.raises(SuiteError, match="sanity check"):
+        freeze_mod.add_cases(root, suite_dir, nodeids=["tests/test_toy.py::test_sum"])
+    assert (suite_dir / "suite.toml").read_text() == text
+    assert sorted((suite_dir / "harnesses").iterdir()) == files

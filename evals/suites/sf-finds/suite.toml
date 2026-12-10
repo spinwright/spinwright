@@ -1,0 +1,27 @@
+# Accumulating suite of in-the-wild finds (SPEC §20.1): tests where a real
+# spinwright run found a good optimization. Cases are only appended
+# (`spinwright eval freeze <ws> --suite evals/suites/sf-finds --add --case ...`),
+# each pinned to the unchanged commit its run improved.
+name = "sf-finds"
+repo = "https://github.com/static-frame/static-frame.git"
+commit = "35625b559aade704c1d62cd6ff4f5fdf997034c3"  # default commit for cases without their own
+python = "3.14"
+requirements = ["requirements-dev-3_14.txt"]
+extras = []
+
+# Fixed for comparability across pairs (matches the static-frame Action's
+# settings: single-shot, nox format, ruff lint).
+[config]
+# max_attempt_minutes: hard limit on the supervisor + worker conversations
+# (the gate, review and judge run after it; see eval.yml's cell timeout).
+budget = { max_patches_proposed = 1, tokens_per_run = 2_000_000, max_wall_clock_minutes = 20, max_attempt_minutes = 30, max_review_turns = 12, max_review_minutes = 10 }
+pr = { format_command = "nox -s format", lint_command = "ruff check --output-format concise" }
+
+# static-frame PR #1217 (claude-opus-5-5 + claude-haiku-5-5, grouped
+# selection): assume_unique=True in index_hierarchy_intersection's
+# intersect1d loop, -78% Callgrind instructions.
+[[case]]
+id = "index_hierarchy_intersection"
+nodeid = "static_frame/test/unit/test_index_hierarchy_set_utils.py::TestUnit::test_index_hierarchy_intersection"
+harness = "harnesses/static_frame_test_unit_test_index_hierarchy_set_utils__TestUnit__test_index_hierarchy_intersection.py"
+regression = ["static_frame/test/unit/test_index_hierarchy_set_utils.py"]

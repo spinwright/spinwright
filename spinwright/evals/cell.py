@@ -106,35 +106,42 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def prepare_workspace(
-    suite: Suite, root: Path | None, *, branch: str, emit: Callable[[str], None]
+    suite: Suite,
+    root: Path | None,
+    *,
+    branch: str,
+    emit: Callable[[str], None],
+    commit: str = "",
 ) -> Workspace:
-    """A workspace whose repo is at ``suite.commit`` on a fresh ``branch``.
+    """A workspace whose repo is at ``commit`` (default: ``suite.commit``; a
+    case's own commit in an accumulating suite) on a fresh ``branch``.
 
     ``root`` that already holds a prepped workspace (``spinwright prep``) is
-    reused: the repo is force-reset to the suite commit (tracked changes and
+    reused: the repo is force-reset to that commit (tracked changes and
     untracked files are discarded; ignored files such as build artifacts of
     the editable install are kept). Otherwise a new workspace is cloned and
     its venv built, at ``root`` or a temporary directory."""
+    commit = commit or suite.commit
     if root is not None and (root / "repo" / ".git").exists():
         ws = workspace_mod.reuse(root)
-        emit(f"resetting workspace {root} to {suite.commit[:12]}")
+        emit(f"resetting workspace {root} to {commit[:12]}")
         repo = ws.repo_dir
-        if _git(repo, "cat-file", "-t", suite.commit) != "commit":
-            _git(repo, "fetch", "origin", suite.commit)
-        _git(repo, "checkout", "-f", "-B", branch, suite.commit)
+        if _git(repo, "cat-file", "-t", commit) != "commit":
+            _git(repo, "fetch", "origin", commit)
+        _git(repo, "checkout", "-f", "-B", branch, commit)
         _git(repo, "clean", "-fd")
         return Workspace(
             root=ws.root,
             repo_dir=repo,
             venv_dir=ws.venv_dir,
             branch=branch,
-            base_sha=suite.commit,
+            base_sha=commit,
             keep=True,
         )
-    emit(f"cloning {suite.repo} at {suite.commit[:12]}")
+    emit(f"cloning {suite.repo} at {commit[:12]}")
     ws = workspace_mod.create(
         source=suite.repo,
-        ref=suite.commit,
+        ref=commit,
         branch_prefix="",
         branch_suffix=branch,
         keep=True,
@@ -174,7 +181,7 @@ def install_harness(
         sha = workspace_mod.commit(
             ws, paths, message=f"spinwright: eval harness {suite.name}/{case.id}"
         )
-    else:  # the suite commit already carries this exact harness
+    else:  # the case commit already carries this exact harness
         sha = _git(ws.repo_dir, "rev-parse", "HEAD")
     return (
         Workspace(
@@ -410,7 +417,12 @@ def run_cell(
     case = suite.case(cell.case)
     data: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
-        "suite": {"name": suite.name, "hash": suite.hash, "commit": suite.commit},
+        "suite": {
+            "name": suite.name,
+            "hash": suite.hash,
+            "commit": suite.commit_for(case),
+            "case_hash": case.hash,
+        },
         "cell": cell.to_dict(),
         "nodeid": case.nodeid,
         "spinwright": {
@@ -438,7 +450,11 @@ def run_cell(
 
         data["stage"] = "workspace"
         ws = prepare_workspace(
-            suite, workspace, branch=f"spinwright/eval-{cell.id}", emit=say
+            suite,
+            workspace,
+            branch=f"spinwright/eval-{cell.id}",
+            emit=say,
+            commit=suite.commit_for(case),
         )
         ws, harness = install_harness(ws, suite, case, cfg.corpus.dir)
         venv_python = venv_mod.python_executable(ws)

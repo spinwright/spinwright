@@ -378,7 +378,7 @@ spinwright eval run-cell --suite evals/suites/sf-2026-12 --case pivot_core_b \
 spinwright eval report results --prices evals/prices.toml --out report
 ```
 
-The full matrix runs in GitHub Actions. Trigger the **spinwright eval** workflow (`.github/workflows/eval.yml`) with a suite, a roster and a number of repeats. It needs `OLLAMA_API_KEY`, plus `ANTHROPIC_API_KEY` for a Claude judge. To build a new suite when the target moves on, use `spinwright eval freeze <workspace> --suite evals/suites/<new> --name <new> --case NODEID...`.
+The full matrix runs in GitHub Actions. Trigger the **spinwright eval** workflow (`.github/workflows/eval.yml`) with a suite, a roster and a number of repeats. It needs `OLLAMA_API_KEY`, plus `ANTHROPIC_API_KEY` for a Claude judge. To build a new suite when the target moves on, use `spinwright eval freeze <workspace> --suite evals/suites/<new> --name <new> --case NODEID...`. To add an in-the-wild find to an accumulating suite such as `evals/suites/sf-finds`, prep a workspace at the find's extraction commit and run `spinwright eval freeze <workspace> --suite evals/suites/sf-finds --add --case NODEID --note "..."`. Each case pins its own target commit (SPEC §20.1).
 
 ## Development
 

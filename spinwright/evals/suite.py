@@ -1,12 +1,22 @@
 """Benchmark suites and model-pair rosters.
 
 A suite is a directory (``evals/suites/<name>/``) holding ``suite.toml`` and
-the frozen extraction harnesses it names. It pins the target repo to one
-commit, so every pair optimizes identical code with identical harnesses. A
-suite is never edited in place: when the target moves on, freeze a new one
-(``spinwright eval freeze``). ``suite_hash`` covers ``suite.toml`` and every
-harness file, and is recorded in each result so reports never silently mix
-suite versions.
+the frozen extraction harnesses it names. It pins the target repo to a
+commit, so every pair optimizes identical code with identical harnesses.
+
+Two kinds of suite:
+
+- **Snapshot** suites (e.g. ``sf-2026-12``) pin every case to the suite
+  commit and are never edited: when the target moves on, freeze a new one.
+- **Accumulating** suites (e.g. ``sf-finds``) collect in-the-wild finds. A
+  case may pin its own ``commit`` (the unchanged code a real run improved),
+  and cases are only ever appended (``spinwright eval freeze --add``), never
+  changed.
+
+``suite_hash`` covers ``suite.toml`` and every harness file. Each case also
+has its own ``hash`` (the shared settings plus its commit, nodeid, regression
+paths, harness and NOTES), recorded in each result, so reports compare a
+case's results across runs as long as that case is unchanged.
 
 A pairs file (``evals/pairs/<name>.toml``) names the fixed judge model and
 the (supervisor, worker) pairs under test.
@@ -15,9 +25,10 @@ the (supervisor, worker) pairs under test.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from spinwright import config as cfg_mod
@@ -36,6 +47,8 @@ class Case:
     nodeid: str
     harness: str  # path relative to the suite directory
     regression: tuple[str, ...] = ()  # pytest paths for the regression check
+    commit: str = ""  # the target commit for this case (default: the suite's)
+    hash: str = ""  # set by ``load``
 
     def harness_path(self, suite_dir: Path) -> Path:
         return suite_dir / self.harness
@@ -66,6 +79,9 @@ class Suite:
             f"suite {self.name!r} has no case {case_id!r} "
             f"(cases: {', '.join(c.id for c in self.cases)})"
         )
+
+    def commit_for(self, case: Case) -> str:
+        return case.commit or self.commit
 
     def spinwright_config(self) -> cfg_mod.Config:
         return cfg_mod.from_dict(self.config)
@@ -136,7 +152,8 @@ _SUITE_KEYS = {
     "config",
     "case",
 }
-_CASE_KEYS = {"id", "nodeid", "harness", "regression"}
+_CASE_KEYS = {"id", "nodeid", "harness", "regression", "commit"}
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def load(suite_dir: str | Path) -> Suite:
@@ -156,7 +173,7 @@ def load(suite_dir: str | Path) -> Suite:
     for key in ("name", "repo", "commit"):
         if not isinstance(raw.get(key), str) or not raw[key]:
             raise SuiteError(f"{path}: `{key}` is required")
-    if not re.fullmatch(r"[0-9a-f]{40}", raw["commit"]):
+    if not _SHA_RE.fullmatch(raw["commit"]):
         raise SuiteError(f"{path}: `commit` must be a full 40-hex commit SHA")
     config = raw.get("config", {})
     try:
@@ -178,15 +195,30 @@ def load(suite_dir: str | Path) -> Suite:
         if rc["id"] in seen:
             raise SuiteError(f"{path}: duplicate case id {rc['id']!r}")
         seen.add(rc["id"])
+        commit = rc.get("commit", "")
+        if commit and not (isinstance(commit, str) and _SHA_RE.fullmatch(commit)):
+            raise SuiteError(
+                f"{path}: case {rc['id']}: `commit` must be a full 40-hex commit SHA"
+            )
         case = Case(
             id=rc["id"],
             nodeid=rc["nodeid"],
             harness=rc["harness"],
             regression=tuple(rc.get("regression", ())),
+            commit=commit,
         )
         if not case.harness_path(d).is_file():
             raise SuiteError(f"{path}: case {case.id}: harness {case.harness} missing")
         cases.append(case)
+    shared = {
+        "repo": raw["repo"],
+        "commit": raw["commit"],
+        "python": str(raw.get("python", "")),
+        "requirements": list(raw.get("requirements", ())),
+        "extras": list(raw.get("extras", ())),
+        "config": config,
+    }
+    cases = [replace(c, hash=case_hash(d, c, shared)) for c in cases]
     if not cases:
         raise SuiteError(f"{path}: no [[case]] entries")
 
@@ -202,6 +234,24 @@ def load(suite_dir: str | Path) -> Suite:
         cases=tuple(cases),
         hash=suite_hash(d, cases),
     )
+
+
+def case_hash(suite_dir: Path, case: Case, shared: dict) -> str:
+    """sha256 (first 16 hex) over the settings every case shares, this case's
+    resolved commit, nodeid and regression paths, and its harness + NOTES."""
+    h = hashlib.sha256()
+    meta = {
+        **shared,
+        "commit": case.commit or shared["commit"],
+        "nodeid": case.nodeid,
+        "regression": list(case.regression),
+    }
+    h.update(json.dumps(meta, sort_keys=True, default=str).encode())
+    for f in (case.harness_path(suite_dir), case.notes_path(suite_dir)):
+        if f.exists():
+            h.update(b"\0")
+            h.update(f.read_bytes())
+    return h.hexdigest()[:16]
 
 
 def suite_hash(suite_dir: Path, cases: list[Case] | tuple[Case, ...]) -> str:

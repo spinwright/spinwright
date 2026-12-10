@@ -113,6 +113,31 @@ def _gain(cell: dict) -> float | None:
     return best.get("improvement_pct")
 
 
+def _check_comparable(cells: list[dict]) -> None:
+    """Cells must come from one suite, and each case from one version of it.
+    A case's version is its ``case_hash`` (older cells: the suite hash), so
+    an accumulating suite's results stay comparable as cases are appended."""
+    names = sorted({c["suite"]["name"] for c in cells})
+    if len(names) > 1:
+        raise ReportError(
+            f"cells come from different suites ({', '.join(names)}); "
+            "pass --allow-mixed to report them together"
+        )
+    versions: dict[str, set[str]] = defaultdict(set)
+    for c in cells:
+        s = c["suite"]
+        versions[c["cell"]["case"]].add(s.get("case_hash") or s["hash"])
+    mixed = {case: v for case, v in versions.items() if len(v) > 1}
+    if mixed:
+        listed = "; ".join(
+            f"{k}: {', '.join(sorted(v))}" for k, v in sorted(mixed.items())
+        )
+        raise ReportError(
+            f"cells come from different versions of a case ({listed}); "
+            "pass --allow-mixed to report them together"
+        )
+
+
 def report(
     cells: list[dict],
     *,
@@ -124,12 +149,8 @@ def report(
         raise ReportError("no cell.json files found")
     prices = prices or {}
     suites = {(c["suite"]["name"], c["suite"]["hash"]) for c in cells}
-    if len(suites) > 1 and not allow_mixed:
-        listed = ", ".join(f"{n}@{h}" for n, h in sorted(suites))
-        raise ReportError(
-            f"cells come from different suite versions ({listed}); "
-            "pass --allow-mixed to report them together"
-        )
+    if not allow_mixed:
+        _check_comparable(cells)
     by_pair: dict[str, list[dict]] = defaultdict(list)
     pair_specs: dict[str, tuple[str, str]] = {}
     cases: list[str] = []

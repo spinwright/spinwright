@@ -1059,15 +1059,19 @@ Scratch state (2026-12-02):
 - `name`, `repo` (a public clone URL) and `commit` (a full SHA);
 - `python`, `requirements`, `extras` (for prep);
 - `[config]`: spinwright config overrides, the same sections as `spinwright.toml`, fixed for comparability;
-- `[[case]]` entries: `id`, `nodeid`, `harness` (a path under `harnesses/`), `regression` (pytest paths; the default is the test's file).
+- `[[case]]` entries: `id`, `nodeid`, `harness` (a path under `harnesses/`), `regression` (pytest paths; the default is the test's file), and an optional `commit` (a full SHA; default: the suite's) that pins this case's target code.
 
 Harness `.NOTES.md` files sit next to the harnesses.
 
 Loading is strict (`evals/suite.py`): unknown keys, missing harnesses, duplicate ids, a non-SHA commit and bad config all raise.
 
-`suite_hash` (16 hex chars) covers `suite.toml` and every harness and NOTES file. It is recorded in each result, and `eval report` refuses to mix hashes without `--allow-mixed`.
+`suite_hash` (16 hex chars) covers `suite.toml` and every harness and NOTES file. Each case also has a **case hash**: the settings all cases share (repo, commit, python, requirements, extras, `[config]`), plus the case's resolved commit, nodeid, regression paths, harness and NOTES. Both are recorded in each result. `eval report` refuses, without `--allow-mixed`, cells from different suites or from different versions of one case. Older cells without a case hash use the suite hash.
 
-**Suites are never edited in place.** When the target moves on, freeze a new one:
+There are two kinds of suite:
+- **Snapshot suites** (`sf-2026-12`) pin every case to the suite commit and **are never edited**. When the target moves on, freeze a new one.
+- **Accumulating suites** (`sf-finds`) collect in-the-wild finds: tests where a real run found a good optimization. Cases are only ever appended, each pinned to the unchanged commit that run improved. Earlier cases keep their case hash, so their results stay comparable as the suite grows.
+
+Freeze a new suite:
 
 `spinwright eval freeze <ws> --suite evals/suites/<new> --name <new> --case NODEID... [--repo URL] [--python] [-r FILE] [--config-file F]`
 
@@ -1075,12 +1079,26 @@ Loading is strict (`evals/suite.py`): unknown keys, missing harnesses, duplicate
 - Each harness must pass its sanity check and take at least `min_run_seconds` per `run()`.
 - A failed freeze removes what it wrote.
 
+Append a find to an accumulating suite:
+
+`spinwright eval freeze <ws> --suite evals/suites/sf-finds --add --case NODEID... [--note TEXT]`
+
+1. Prep a workspace at the find's extraction commit, which is the spinwright commit that added the harness. It is on the find's PR branch, and its parent is the unchanged code:
+   `spinwright prep <repo-url> -w WS --ref <extraction sha> -r <requirements>`.
+2. Run `freeze --add`. It validates the harness there, like `freeze` does. It copies the harness and NOTES, appending `__<commit12>` when the same test is already frozen at another commit. It then appends a `[[case]]` with `commit = <unchanged sha>` when that differs from the suite commit, plus `--note` as a comment.
+3. The same test at the same commit is refused. A failure restores `suite.toml` and removes the copied files.
+
+Each cell is prepped at its case's commit, so one accumulating suite can span many target commits. Python, requirements and `[config]` are suite-wide; a find that needs different ones goes in a new suite.
+
 **`sf-2026-12`:** static-frame `35625b55` (master on 2026-12-04, the commit PR #1215 ran on).
 - **Cases:** `pivot_core_b` (the 31 ms harness from #1215's CI run), `reduce_to_frame_a1` and `frame_group_c` (harnesses from the scratch workspace).
 - **Config:** single-shot, `nox -s format`, ruff lint.
 - **Left out:**
   - `pivot_core_a`: its old harness runs 0.12 ms, below the 1 ms minimum;
   - `type_blocks_group_d`: no harness. Extract it (and re-extract `pivot_core_a`) at this commit for a later suite.
+
+**`sf-finds`** (accumulating): static-frame finds, suite commit `35625b55`.
+- **`index_hierarchy_intersection`** (from PR #1217; `claude-opus-5-5` + `claude-haiku-5-5`, test picked by grouped selection, §5.1): `assume_unique=True` on the `intersect1d` loop in `index_hierarchy_intersection`, for −78% Callgrind instructions and −86% wall time. The harness was frozen from the PR's extraction commit `c2277eee`. The case tests whether a pair can follow a profile down to a one-line root cause inside NumPy (`_unique_hash`).
 
 ### 20.2 Rosters (`evals/pairs/<name>.toml`)
 
@@ -1108,6 +1126,7 @@ Held back for a later round: `hy4`, `inkling-2-small`, `mistral-large-4` and `ki
 | `eval preflight --pairs P [--out F]` | One tool-calling round trip per distinct model, judge included, through our providers. Catches bad slugs and keys, missing tool calling, and response quirks. Exits 1 if the judge fails. |
 | `eval matrix --suite S --pairs P [--repeats N] [--cases a,b] [--only-pairs x,y] [--preflight F] [--max-cells 256]` | Prints `{"include": [cells]}` for a GHA matrix. Cases are outermost; pairs using a model that failed preflight are dropped. |
 | `eval run-cell --suite S --case ID (--pairs P --pair NAME \| --supervisor-model/--worker-model/--judge-model) [--repeat K] [--workspace WS] --out DIR` | Runs one cell (§20.4). Exits 0 even when the cell errored. Trailers: `CELL=… STATUS=… SUCCESS=… GAIN=… ERROR_KIND=…`, `CELL_JSON=…`. |
+| `eval freeze WS --suite S (--name N \| --add) --case NODEID... [--note T] [--repo URL] [--python V] [-r FILE] [--config-file F]` | Freezes a new suite, or appends cases to an accumulating one (§20.1). |
 | `eval report RESULTS... [--prices F] [--out DIR] [--allow-mixed]` | Writes `report.md` (by pair, pair × case, errors) and `cells.csv` (one row per cell). |
 
 ### 20.4 A cell (`evals/cell.py`)
