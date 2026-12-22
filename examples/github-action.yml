@@ -18,7 +18,7 @@
 #
 # Models: the supervisor (analysis, delegation, reviews) and the worker
 # (writes code, runs tools) can come from different providers. Leave both
-# blank for the defaults (anthropic/claude-opus-5-5 and
+# blank for the defaults (anthropic/claude-opus-5-6 and
 # anthropic/claude-haiku-5-5).
 #
 # Customization:
@@ -56,7 +56,7 @@ on:
         required: false
         default: ""
       supervisor_model:
-        description: "Supervisor model: analysis, delegation, reviews (e.g. anthropic/claude-opus-5-5). Blank = config default."
+        description: "Supervisor model: analysis, delegation, reviews (e.g. anthropic/claude-opus-5-6). Blank = config default."
         required: false
         default: ""
       worker_model:

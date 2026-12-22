@@ -13,7 +13,7 @@ from spinwright.llm import factory as factory_mod
 RolesFactory = Callable[[str, str], factory_mod.ModelRoles]
 
 _SPEC_HELP = (
-    "A model spec is explicit `provider/model_id` — `anthropic/claude-opus-5-5`, "
+    "A model spec is explicit `provider/model_id` — `anthropic/claude-opus-5-6`, "
     "`openai/gpt-5-mini`, `ollama/glm-5.2`, `openrouter/anthropic/claude-sonnet-4.6` "
     "(OpenRouter ids pass through after the first `/`) — or a bare name "
     "auto-routed by heuristics (`claude-*` → anthropic, `gpt-*` / `o[1-9]-*` → "
@@ -30,7 +30,7 @@ def add_model_args(parser: argparse.ArgumentParser) -> None:
         metavar="SPEC",
         help=(
             "Model for analysis, delegation and reviews (default: [models] "
-            "supervisor, else anthropic/claude-opus-5-5). " + _SPEC_HELP
+            "supervisor, else anthropic/claude-opus-5-6). " + _SPEC_HELP
         ),
     )
     parser.add_argument(

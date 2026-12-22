@@ -119,7 +119,7 @@ class BudgetConfig:
     )
 
 
-DEFAULT_SUPERVISOR_MODEL = "anthropic/claude-opus-5-5"
+DEFAULT_SUPERVISOR_MODEL = "anthropic/claude-opus-5-6"
 DEFAULT_WORKER_MODEL = "anthropic/claude-haiku-5-5"
 
 

@@ -6,7 +6,7 @@ harness, drives LLM agents that profile + edit + measure, and opens a PR
 with the surviving optimizations.
 
 Two models share the work: a **supervisor** (a strong model, default
-`anthropic/claude-opus-5-5`) analyzes, directs, and reviews; a **worker** (a
+`anthropic/claude-opus-5-6`) analyzes, directs, and reviews; a **worker** (a
 cheap model, default `anthropic/claude-haiku-5-5`) writes code and runs tools.
 They can come from different providers.
 
@@ -271,7 +271,7 @@ Spinwright uses two model roles, each any provider:
 
 | Role | Does | Flag | Config | Default |
 |---|---|---|---|---|
-| supervisor | analysis, delegation, harness and patch reviews | `--supervisor-model` | `[models] supervisor` | `anthropic/claude-opus-5-5` |
+| supervisor | analysis, delegation, harness and patch reviews | `--supervisor-model` | `[models] supervisor` | `anthropic/claude-opus-5-6` |
 | worker | writes harnesses and patches, runs tools | `--worker-model` | `[models] worker` | `anthropic/claude-haiku-5-5` |
 
 `--model` (or `[models] model`) sets both roles at once; the role-specific
@@ -282,7 +282,7 @@ auto-routed via heuristics.
 
 | Spec | Provider | Heuristic for bare names |
 |---|---|---|
-| `anthropic/claude-opus-5-5`, `anthropic/claude-haiku-5-5` | Anthropic API | bare `claude-*` |
+| `anthropic/claude-opus-5-6`, `anthropic/claude-haiku-5-5` | Anthropic API | bare `claude-*` |
 | `openai/gpt-5-mini`, `openai/gpt-4o` | OpenAI API | bare `gpt-*`, `o[1-9]-*` |
 | `ollama/glm-5.2` | Ollama Cloud (default) or self-hosted | none — always prefix |
 | `openrouter/anthropic/claude-sonnet-4.6` | [OpenRouter](https://openrouter.ai) | none — always prefix |
@@ -343,7 +343,7 @@ max_review_minutes = 10      # patch review time cap
 tokens_per_run = 2_000_000
 
 [models]
-supervisor = "anthropic/claude-opus-5-5"
+supervisor = "anthropic/claude-opus-5-6"
 worker = "anthropic/claude-haiku-5-5"   # e.g. "ollama/glm-5.2", "openrouter/openai/gpt-5-mini"
 # model = "..."                          # shorthand: one spec for both roles
 ```
@@ -423,7 +423,7 @@ tab). Useful inputs:
 | `test_path` | blank | Repo-relative subtree; scopes BOTH auto-select AND the regression check |
 | `requirements` | blank | Repo-relative path to a requirements file, forwarded to `prep -r` |
 | `extras` | blank | Comma-separated `[project.optional-dependencies]` extras |
-| `supervisor_model` | blank ⇒ config default | e.g. `anthropic/claude-opus-5-5` |
+| `supervisor_model` | blank ⇒ config default | e.g. `anthropic/claude-opus-5-6` |
 | `worker_model` | blank ⇒ config default | e.g. `anthropic/claude-haiku-5-5`, `ollama/glm-5.2` |
 | `model` | blank | one spec for both roles (the two above take precedence) |
 | `always_publish` | false | Open a review PR even when no patch clears the gate |
