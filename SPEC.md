@@ -137,7 +137,7 @@ spinwright/
 
   | Role | Used for | Default |
   |---|---|---|
-  | supervisor | optimization analysis + delegation, harness review, patch review | `anthropic/claude-opus-5-5` |
+  | supervisor | optimization analysis + delegation, harness review, patch review | `anthropic/claude-opus-5-6` |
   | worker | harness writing/revision, delegated optimization tasks (edits, `run_python`, profiling) | `anthropic/claude-haiku-5-5` |
 
   Resolution per role: `--supervisor-model` / `--worker-model` > `--model` (both roles) > `[models] supervisor` / `worker` > `[models] model` (both) > default. The same precedence applies to the workflow inputs `supervisor_model`, `worker_model`, `model`. `make_roles` builds both providers eagerly (one shared instance when the specs match), so a missing key for either role fails before any work.
@@ -145,7 +145,7 @@ spinwright/
 
   | Spec form | Provider | Example |
   |---|---|---|
-  | `anthropic/<model_id>` | Anthropic SDK | `anthropic/claude-opus-5-5` |
+  | `anthropic/<model_id>` | Anthropic SDK | `anthropic/claude-opus-5-6` |
   | `openai/<model_id>` | OpenAI Chat Completions API | `openai/gpt-5-mini` |
   | `ollama/<model_id>` | Ollama via OpenAI-compat (`$OLLAMA_HOST/v1`; default Ollama Cloud `https://ollama.com`) | `ollama/kimi-k2.7-code` |
   | `openrouter/<org>/<model>` | OpenRouter via OpenAI-compat (`https://openrouter.ai/api/v1`); everything after the first `/` is the OpenRouter model id | `openrouter/anthropic/claude-sonnet-4.6` |
@@ -499,7 +499,7 @@ max_review_turns = 12          # patch review (gate review and eval judge) turn 
 max_review_minutes = 10        # patch review time cap; 0 disables
 
 [models]
-supervisor = ""                # "" ⇒ model, else "anthropic/claude-opus-5-5"
+supervisor = ""                # "" ⇒ model, else "anthropic/claude-opus-5-6"
 worker = ""                    # "" ⇒ model, else "anthropic/claude-haiku-5-5"
 model = ""                     # shorthand for both roles
 # each: provider/model or bare claude-*/gpt-*/o[1-9]*
@@ -743,7 +743,7 @@ Designed at the outset but not built. Retained as direction, not commitment.
 
 - **Version 1.1.0, unreleased.** 1.0.0 was released to PyPI on 2026-06-18. 1.1.0 adds everything in "Done this session" below. The pipeline works end to end locally, and as a reusable GitHub Action against static-frame (verified with 1.0.0-era code; not yet re-run in CI with 1.1.0).
 - **Tests:** 307 passed, 1 skipped by default (`pytest`, ~45 s). There are also 18 `slow` tests (`pytest -m slow`, ~115 s) that drive the real measure/gate/commit/regression pipeline on a toy repo with a scripted fake LLM (`tests/agent_script.py` builds supervisor → worker → review sequences). No test calls a real LLM. CI runs only the default set.
-- **Two model roles.** A supervisor (default `anthropic/claude-opus-5-5`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
+- **Two model roles.** A supervisor (default `anthropic/claude-opus-5-6`) analyzes, delegates to, and reviews a worker (default `anthropic/claude-haiku-5-5`). §4.2, §5.3, §7.2, §7.6.
 - **Single-shot by default:** `max_patches_proposed = 1` and a 15-minute wall clock, so a typical `run` is one focus → one delegated patch → one gate decision → one review.
 - **First live run with the two roles** (2026-11-30, `optimize` on `test_index_hierarchy_union` in `../spinwright-sf`, Opus supervisor + Haiku worker):
   - **Accepted:** wall time −39.6% (4.03 → 2.43 ms). Peak memory 1.80 → 1.85 MB.
